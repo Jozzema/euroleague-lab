@@ -1,0 +1,350 @@
+# euroleague-lab: technical note
+
+<p class="meta">December 2026 · Work in progress</p>
+
+euroleague-lab builds teams for the official EuroLeague Fantasy Challenge. It archives every public
+EuroLeague box score, play-by-play and shot since 2007-08, rebuilds the game's fantasy scores and price
+changes from them exactly, and records the game's own state (prices, ownership, availability) before
+each deadline. On top of that it is building player projections, a joint model of scores within a
+round, and an optimiser that picks the squad, the starting five, the sixth man and the captain against
+an explicit objective. Three teams, one per objective, are planned by an agent that runs unattended,
+in dry-run.
+
+Sections 1, 2 and the scoring rebuild in 3 and 5 describe what exists and has been checked. The rest
+is the design for phases 3 to 6 of `roadmap.md`, marked as such.
+
+## 1. Problem
+
+The game (run on Dunkest's Fantaking platform) has these rules, as observed in the game on 12 December
+2026 (`game-rules.md`):
+
+- **Squad.** 10 players and 1 head coach: 4 guards, 4 forwards, 2 centres, at most 6 from one club,
+  bought with a budget of 100 credits at the season start (a team created at matchday 17 got 104.8).
+- **Line-up.** A starting five in one of five formations (G-F-C: 2-2-1, 2-1-2, 1-2-2, 1-3-1, 3-1-1), a
+  sixth man and the coach count in full; the other 4 bench players count half. One starter is captain
+  and scores double.
+- **Rounds and turns.** Each EuroLeague round is one fantasy matchday (38 in the regular season). A
+  matchday is split into turns, one per game day. Each turn locks one minute before its first tip-off.
+  Between turns, starters, sixth man, formation and captain can be changed, **but only towards players
+  who have not played yet**; a starter who has played can be benched and his score halves.
+- **Transfers.** Up to 4 per matchday (the coach counts as one), unlimited in set windows.
+- **Scoring.** For a player with Performance Index Rating $\text{PIR}_i$ in a game his club wins
+  ($\text{won}_i = 1$) or loses:
+
+  $$f_i = \text{PIR}_i + 0.1\,|\text{PIR}_i|\,\text{won}_i, \qquad f_i = 0 \text{ if he did not play.}$$
+
+  The coach scores by his club's final margin $m$ (overtime included):
+
+  $$c(m) = \begin{cases} 10, 20, 25 & m \in [1,10], [11,20], [21,\infty) \\ -5, -10, -20 & -m \in [1,10], [11,20], [21,\infty) \end{cases}$$
+
+- **Prices.** After each matchday, for a player with price $p$ and score $f$:
+
+  $$\Delta p = \operatorname{round}_{0.1}\!\left(\frac{f - 1.1\,p}{25}\right), \qquad \Delta p = -0.1 \text{ if he did not play}, \qquad p \ge 4.0,$$
+
+  and $(f - p)/40$ for coaches. Prices are a deterministic function of scores, so a points forecast is
+  also a price forecast, and team value can be planned.
+
+**Matchday score.** With starters $S$ ($|S| = 5$), sixth man $x$, bench $B$ ($|B| = 4$), coach $h$ and
+captain $k \in S$:
+
+$$F = \sum_{i \in S} f_i + f_k + f_x + \tfrac{1}{2}\sum_{i \in B} f_i + c_h.$$
+
+**Objective.** Different competitions reward different things (`objectives.md`). The engine is the
+same; the objective is chosen per team:
+
+| Competition | Objective |
+|---|---|
+| Classic league (season total) | maximise expected points over a horizon of matchdays, including the points that team value buys later |
+| Round prize in a large field | maximise $P(F > \text{best score in the field})$: an upper-tail objective |
+| Head-to-head | maximise $P(F > F_{\text{opp}})$ against one known opponent each matchday |
+
+Over a season the total is a sum of about 38 matchday scores: its mean grows like $n$ and its spread
+like $\sqrt n$, so **expected points dominate the season objective**. Chasing round wins costs expected
+points, so the two are not the same problem.
+
+## 2. Data layer
+
+**Sources.**
+
+- **EuroLeague public data** (no login): game list, box scores, play-by-play and shot charts for every
+  game since 2007-08 (`data-sources.md`).
+- **The fantasy game's data** (the same JSON the web app uses, behind a login): each matchday's
+  players list (price, ownership, injury, probability of playing, turn), the schedule, injuries and each
+  player's points trend. The token lives only in `.env`; the fetcher sends GET requests only and stops
+  on HTTP 401.
+
+**Storage.** Three layers:
+
+1. **Raw archive.** Every response as received, gzipped, one file per call, with a call log. Never
+   edited, kept outside the repository. 99 MB for E2007–E2026.
+2. **Warehouse.** A DuckDB file rebuilt from scratch from the archive by numbered SQL files
+   (`sql/duckdb/NNN_*.sql`), so every derived table can be recreated and every parser rerun. 50 MB.
+   A SQL file whose raw inputs are missing is skipped (`-- needs:` header), so a checkout with only
+   EuroLeague data still builds.
+3. **Live** (planned): Supabase for what runs unattended, synced back into the archive.
+
+| Table | Rows (13 Dec 2026) |
+|---|---|
+| `game` | 5,502 games, E2007–E2026 |
+| `player_game` (box score) | 122,919 |
+| `pbp_event` (play-by-play) | 2.70 M |
+| `shot` | 781 k |
+| `fantasy_player_matchday`, `fantasy_points`, `fantasy_snapshot` | 2026-27 so far |
+
+**Fetching.** One call every 1.5 s, a call budget per run, resumable, and **no retry on HTTP 429**:
+the run stops and is restarted later. The full backfill took about 14,000 calls with no errors.
+Two source-data faults (E2017 round 14, E2018 round 21) are listed in `source_issue` and excluded from
+the checks by name, not by loosening them.
+
+**Snapshots and scheduling.** Ownership, probability of playing and injuries are only ever served as
+of now, so they are recorded at 09:00 and 17:45 Madrid time and shortly before every turn locks; their
+history is only what we record. The runs are GitHub Actions workflows on fresh machines:
+
+- **Started on time by the database.** A `pg_cron` job in Supabase ticks every 5 minutes and starts the
+  workflow for each daily slot (stored in Madrid time, so daylight saving needs no handling) and once
+  per turn, up to 25 minutes before it locks. Each snapshot publishes the matchday's lock times (first
+  tip-off minus one minute) for it. GitHub's own cron, which can start hours late, is only a fallback.
+- **State in Storage.** A run pulls the fantasy files it needs (the latest points trend per player is
+  enough) from Supabase Storage, fetches, builds the fantasy tables, plans, and pushes back what is
+  new. Files are immutable, so syncing only ever adds; the full archive and warehouse stay local.
+
+**Joining the two sources.** The game uses its own club codes (mapped in `fantasy_team_map`) and
+player ids. A fantasy player is matched to a box-score row by normalised surname (accents, hyphens,
+dots and suffixes like Jr or IV removed) within his club and game. Shirt numbers are reused and
+sometimes outdated, so they are a fallback only for rows no name has claimed.
+
+**Checks.** `check_*` views must be empty for the build to pass: PIR rebuilt from the box-score
+components equals the published PIR; box-score points equal the game score; every player with minutes
+has a box score; shots agree with the box score; fantasy matches agree with games; coach and player
+fantasy points agree with the rebuild (Section 5).
+
+## 3. Models
+
+### 3.1 Scoring and prices (done)
+
+The formulas in Section 1 are implemented as SQL macros (`fantasy_player_pts`, `fantasy_coach_pts`)
+and checked against every 2026-27 fantasy score (Section 5). This turns 19 seasons of box scores into
+fantasy scores, which is the training and backtest set for everything below.
+
+### 3.2 Expected points (designed; baseline in use)
+
+**Baseline in use.** The projection is the player's average over the last five
+matchdays times his probability of playing, $\hat f_i = \bar f_i^{(5)} \cdot \pi_i$. It ignores the
+opponent, home court and minutes; it is the benchmark the model must beat.
+
+**Model (phase 3).** A player's score is split into availability, minutes and a per-minute rate by
+PIR component:
+
+$$E[f_i] = \pi_i \cdot E[\text{min}_i] \cdot \sum_{c} r_{ic}\,(1 + \text{adj}_{c}(\text{opp}, \text{home})) \;+\; 0.1\,E\big[|\text{PIR}_i|\,\text{won}\big],$$
+
+- $\pi_i$ is the probability of playing, from the game's own field and injury list.
+- $E[\text{min}_i]$ comes from recent minutes, shrunk towards the role's average.
+- $r_{ic}$ is his per-minute rate for component $c$ (points, rebounds, assists, missed shots,
+  turnovers, fouls…), shrunk towards his position's rate with weight set by minutes played.
+- $\text{adj}_c$ is the opponent and home effect on that component.
+
+**Coach.** Coach points are a function of the final margin only. A game-result model gives the margin
+as roughly $m \sim N(\mu, \sigma^2)$ with $\mu$ from team ratings and home court, and
+
+$$E[c] = \sum_{b} c_b \,P(m \in b),$$
+
+over the six margin buckets $b$ of Section 1. The same model gives $P(\text{won})$ for the players'
+win bonus.
+
+### 3.3 Joint distribution (designed)
+
+The per-round objectives depend on variance, not only means, and players in the same game are
+correlated: team-mates share possessions (negative), pace and blowouts move a whole team's minutes
+(positive or negative), and the margin links the coach to his players. The plan is to simulate each
+game: draw the margin, then each player's minutes and components conditional on it, which gives
+samples of the vector $f$ with these correlations built in.
+
+### 3.4 Ownership (designed)
+
+For round prizes the benchmark is the field's score $G$, so the relevant variance is relative to what
+the field owns. Ownership $o_i$ (share of teams holding $i$) is recorded twice a day; the field's
+expected score is approximately $\sum_i o_i f_i$ adjusted for line-up shares.
+
+## 4. Decision layer
+
+### 4.1 Squad and line-up (baseline in use)
+
+Squads are picked by an integer program over binary variables $x_i$ (in the squad) and $s_i$
+(scores in full: starter or sixth man), with $\hat f_i$ from Section 3.2:
+
+$$\max \sum_{i \notin H} \hat f_i\left(\tfrac{1}{2}x_i + \tfrac{1}{2}s_i\right) + \sum_{i \in H} \hat f_i\, x_i$$
+
+subject to
+
+- $\sum_i p_i x_i \le$ budget;
+- 4 guards, 4 forwards, 2 centres and 1 coach ($H$) among the $x_i$;
+- at most 6 per club;
+- $s_i \le x_i$, $\sum_{i \notin H} s_i = 6$, at least one of each position among the $s_i$ (so the
+  five starters fit a formation and the sixth man is anyone);
+- the captain is the starter with the highest $\hat f_i$.
+
+Solved with SciPy's MILP (HiGHS) in under a second for ~365 players (`squad.py`). With the current
+squad and $\tau$ trades left, one more constraint plans transfers: $\sum_{i \in \text{current}} x_i \ge 11 - \tau$.
+
+### 4.2 Season objective (designed)
+
+Over a horizon of $T$ matchdays with at most 4 transfers each, choose squads $X_1, \dots, X_T$ to
+maximise
+
+$$\sum_{t=1}^{T} E\big[F_t(X_t)\big] + \lambda\, V_T, \qquad |X_t \setminus X_{t-1}| \le 4,$$
+
+where $V_T$ is the team value at the horizon (worth points because it buys better players later) and
+$\lambda$ falls to 0 at season end. Because prices follow scores deterministically (Section 1), $V_T$
+follows from the same projections. This is the FPL-solver structure (multi-period MILP with transfer
+constraints), adapted to the price rule and the unlimited windows.
+
+**One-matchday version in use (the Buy Low team).** Each squad member adds $\kappa\,E[\Delta p_i]$ with
+$E[\Delta p_i] = \pi_i(\mu_i^{\text{played}} - 1.1p_i)/25 - (1-\pi_i)\,0.1$, and $\kappa$ is the
+budget's shadow price (points per extra credit per matchday, from re-solving 4.1 with 5 more credits,
+0.94 at matchday 17) times a 10-matchday horizon (hand-set).
+
+### 4.3 Per-round objectives (designed)
+
+Haugh and Singal (2021, `prior-art.md`) reduce $P(\text{beat a benchmark})$ to a series of
+mean–variance problems over the squad vector $w$:
+
+- **Round prize:** $\max_w\; \mu'w + \lambda\big(w'\Sigma w - 2\,w'\operatorname{Cov}(f, G)\big)$:
+  add variance, measured relative to what the field owns.
+- **Head-to-head:** favourite $\mu'w - \lambda\, \operatorname{Var}(F - F_{\text{opp}})$, underdog
+  $+\lambda$: a favourite copies the opponent's players, an underdog differs.
+- $\lambda$ is chosen by the simulated win probability. Until that simulation exists, it comes from
+  the normal approximation: winning means $F > b$, so $P = \Phi((\mu_F - b)/\sigma_F)$, and at the
+  expected-points squad maximising it is to first order maximising $\mu_F + \lambda\sigma_F^2$ with
+  $\lambda = (b - \mu_F)/(2\sigma_F^2)$. Taking $b = \mu_F + z\,\sigma_F$ gives $\lambda = z/(2\sigma_F)$;
+  $z = 3.5$ is hand-set until the matchday leaderboard is read ($\lambda \approx 0.05$ at matchday 17).
+- With independent players and $\operatorname{Cov}(f_i, G) \approx o_i\sigma_i^2$ ($o_i$ the share of
+  teams owning $i$), each player is worth $s\mu_i + \lambda\sigma_i^2(s^2 - 2so_i)$ in a slot of weight
+  $s$, which the squad program of 4.1 takes directly (the Heat Check team).
+
+### 4.4 In-round switching (partly built)
+
+Because players can be swapped only towards those who have not played, a squad spread across turns
+carries option value. The captain is an optimal stopping problem: captain an early-turn player and keep
+him if his score $f_1$ beats the value of switching,
+
+$$\text{keep if } f_1 \ge \tau = E\big[\max_{j \in \text{later}} f_j\big],$$
+
+so the captain is worth $E[\max(f_1, \tau)]$, more than $E[f_1]$. Starters work the same way at half
+weight. The squad is valued by its expected score under this policy, not the sum of expected scores.
+
+**Built so far (December 2026): the switch itself.** When the game opens substitutions between turns,
+the agent re-solves the line-up of its own 11 with the same optimiser and the team's objective. Who has
+played is valued at his actual score with no variance left, and is constrained as the game rules say:
+he can be benched but not promoted, and can stay captain but not become one. Scores come from the
+game's points history. A player whose score is not there yet stays exactly where he is (in or out of
+the six, captain or not), and the rest are still re-planned, so an injured starter who has yet to play is
+benched all the same. Since a benched player keeps half his score, swapping a starter who scored $s$ for a
+bench player $B$ still to play gains $\tfrac12(B - s)$: by expected points the swap pays when
+$E[B] > s$. The decision stays with each team's objective (Heat Check's variance term makes it take
+the long shots the other two pass on). The notice also prints $P(B > s)$ for each starter who has played,
+with $B$ normal around his form if he plays and 0 if he doesn't. Valuing a squad by its switching option
+before turn 1 (the threshold $\tau$ above) is not built yet.
+
+## 5. Validation
+
+**Scoring rebuild** (2026-27 matchdays 1–16, all matched player-games):
+
+- **Players:** 3,718 of 3,784 (98.3%) rebuild exactly. The rest are within 2 PIR, most likely box-score
+  corrections the game did not pick up (25 of them in matchday 14). `check_fantasy_player_pts` fails
+  only when no PIR within ±2 explains the game's score.
+- **Coaches:** 320 of 320 exact.
+- **Prices:** "did not play" −0.1 in 1,018 of 1,018 cases; the formula for players who played is exact
+  in 95.3% of changes and every miss is 0.1 low (cause not yet found); coaches 94%.
+
+**Software.** Tests check behaviour: each run-level test feeds a fake API or synthetic raw files and
+checks the warehouse or archive that results (for example: a 401 in the middle of a run stops it and
+writes nothing; a re-run fetches only what is new; the fetcher never calls a write method). New logic
+is mutation-checked: each deliberate bug in the fetcher (7) and the fantasy SQL (9) makes a test fail.
+
+**Planned.** Every model is backtested walk-forward on past seasons, training only on data before the
+scored matchday, against the last-5 baseline and community projections: RMSE, MAE, CRPS, 80% interval
+coverage and rank correlation within position. The optimiser is judged by the points it would have
+scored, and the per-round objectives by simulated against realised win rates.
+
+## 6. Agents and guardrails
+
+The agent (`agent.py`) plans three teams of its own, created for matchday 17 of 2026-27, one per
+objective: expected points (xP), round-prize upside (Heat Check) and expected points plus price rises
+(Buy Low). Before each deadline it reads the game, projects, optimises within the trades left and
+writes a decision journal (inputs, chosen move, expected gain). Between turns it re-sets the line-up
+with the scores already in. It does not write to the game: this repository contains no write path.
+
+Guardrails:
+
+- **Dry-run first.** It only journals what it would do; a human applies the moves by hand, prompted
+  by a notice (6.1). The next run reads the team back, so the journal shows whether the plan was
+  applied: a record of the model against the human's own calls before the agent writes anything.
+- **Diversified.** Each team shares at most four players with each of the others, so the three
+  objectives are tested on genuinely different squads.
+- **Limits.** Within the game's rules only; a kill switch (`EL_AGENT_MODE`, and `EL_LIVE` for the
+  cloud runs); the fetcher's call budget, pauses between calls and no retry on HTTP 429.
+
+### 6.1 A matchday, end to end
+
+Nothing runs on a laptop. A `pg_cron` job in Supabase ticks every five minutes and starts the GitHub
+Actions workflow (`fantasy.yml`) at fixed times and before every lock; each run starts from an empty
+machine, pulls the archive it needs from Supabase Storage and pushes back what it adds.
+
+| When (Madrid time) | Run | What happens |
+|---|---|---|
+| 09:00 every day | `daily` | points history, snapshot, a plan for each team; a notice if the moves changed |
+| 17:45 every day | `snapshot` | ownership, availability and injuries recorded; lock times refreshed |
+| ~25 min before each turn locks | `prelock` | fresh snapshot and plans: the last chance to catch a late injury |
+| between turns | `daily` / `prelock` | the line-up re-solved with the scores already in (4.4) |
+
+```mermaid
+sequenceDiagram
+    participant Cron as pg_cron (Supabase)
+    participant GA as GitHub Actions
+    participant Game as Fantasy game
+    participant Issue as Private issue
+    participant Human
+    Cron->>GA: start the workflow (daily slot or pre-lock)
+    GA->>Game: read config, players, our teams (GET only)
+    GA->>GA: build, project, optimise, journal
+    GA->>Issue: comment, only if the moves changed
+    Issue-->>Human: email and phone notification
+    Human->>Game: apply the moves in the app
+    GA->>Game: next run reads the teams back
+```
+
+**The notice** (`notice.py`) lists, per team, only what would change points: transfers (with prices,
+trades left and the projected gain), a new captain, or a different set of the six who score in full.
+Swapping the sixth man with a starter is not an action, since both score in full. It looks like this:
+
+```markdown
+### R18: transfers lock Tue 22 Dec 17:59 (Madrid)
+
+**xP**: 1 transfer (of 4 left), +3.2 projected points
+- out **Player A** (9.0) → in **Player B** (11.5)
+- captain **Player C** (now Player D)
+- starters …; sixth man …
+- bench …; coach …
+
+**Heat Check**: nothing to do. The team as set is the plan.
+```
+
+**Silence means the plan holds.** Each notice carries a fingerprint of its actions (matchday, turn,
+and each team's moves) and is archived once posted. A run posts only when the fingerprint differs from
+the last one sent: the first plan of a matchday, a change (an injury, a new projection, the moves
+having been applied) or a new turn. A failed post fails the step, so GitHub reports it, and is not
+recorded, so the next run tries again.
+
+**Why a GitHub issue.** It needs no mail server and no credential beyond a token that can only comment
+on one private issue; GitHub delivers each comment by email and to its phone app; and the issue keeps
+every notice in order, next to the run that produced it.
+
+## 7. Limitations and future work
+
+| Limitation | Proposed step |
+|---|---|
+| **No projection model yet.** The teams use a last-5 average. | Phase 3: minutes × rate model, backtested walk-forward on E2007–E2025. |
+| **Price formula 95%.** Misses are all 0.1 low. | Test rounding on unrounded prices and on the price before the previous change. |
+| **Ownership history is short.** The game serves only today's value. | Keep the twice-daily snapshots; model ownership from price, form and past ownership. |
+| **Independence.** The baseline treats players as independent. | Game-level simulation (Section 3.3). |
+| **One season of fantasy data.** Rules can change between seasons. | Re-check the rebuild at the start of 2027-28; the checks fail loudly if anything moves. |

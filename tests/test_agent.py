@@ -1,0 +1,258 @@
+"""The dry-run agent: plans within the trades left, journals, never writes, and obeys its kill switch."""
+
+import json
+from datetime import UTC, datetime
+
+import duckdb
+import pytest
+
+from euroleague_lab import agent
+from euroleague_lab.fantasy import config_url, players_url, trend_url
+from euroleague_lab.squad import Player
+
+NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
+MD, TEAM = 1545, 99
+POS = {"G": "Guard", "F": "Forward", "C": "Center", "HC": "Head Coach"}
+
+
+def listed(pid, pos, club, price, p_play=1, injured=False, turn=1):
+    return {
+        "round": {"number": turn},
+        "id": pid,
+        "first_name": "P",
+        "last_name": str(pid),
+        "position": {"name": POS[pos]},
+        "team": {"abbreviation": club},
+        "quotation": price,
+        "probability_of_playing": p_play,
+        "is_injured": injured,
+    }
+
+
+# Current squad: ids 1-11, all scoring 10. Market: 21-24 score 30 (one injured), 25 is a 40-point
+# centre who'd need two trades' worth of budget.
+SQUAD = [(1, "G"), (2, "G"), (3, "G"), (4, "G"), (5, "F"), (6, "F"), (7, "F"), (8, "F"), (9, "C"), (10, "C")]
+SQUAD += [(11, "HC")]
+PLAYERS = [listed(i, pos, f"K{i}", 8) for i, pos in SQUAD]
+PLAYERS += [listed(21, "G", "A", 8), listed(22, "F", "B", 8), listed(23, "F", "C", 8)]
+PLAYERS += [listed(24, "G", "D", 8, injured=True), listed(25, "C", "E", 30)]
+
+
+class FakeAPI:
+    """GET only: a write attempt would fail with AttributeError."""
+
+    def __init__(self, status_id=1, trades_used=0, roster=None):
+        self.calls = []
+        roster = [i for i, _ in SQUAD] if roster is None else roster
+        self.routes = {
+            config_url(): {"status_id": status_id, "current_matchday": {"id": MD, "number": 18}},
+            agent.team_url(TEAM, MD): {
+                "credits": 90.0,
+                "max_num_trades_per_matchday": 4,
+                "trades": trades_used,
+            },
+            agent.roster_url(TEAM, MD): {
+                "formation_id": 27,
+                "players": [
+                    {"id": i, "court_position": n, "is_captain": n == 2} for n, i in enumerate(roster, 1)
+                ],
+            },
+            players_url(MD): PLAYERS,
+        }
+
+    def get(self, url):
+        self.calls.append(url)
+        return 200, json.dumps({"data": self.routes[url]}).encode()
+
+
+@pytest.fixture
+def con():
+    c = duckdb.connect()
+    c.execute("create table fantasy_points (player_id int, matchday int, fantasy_pts double)")
+    rows = [(i, md, 10.0) for i, _ in SQUAD for md in range(10, 18)]
+    rows += [(i, md, 30.0) for i in (21, 22, 23, 24) for md in range(13, 18)]
+    rows += [(25, md, 40.0) for md in range(13, 18)]
+    rows += [(21, 12, 500.0)]  # outside the 5-matchday window: must not count
+    c.executemany("insert into fantasy_points values (?, ?, ?)", rows)
+    return c
+
+
+def test_plans_within_trades_left_and_skips_the_injured(con):
+    e = agent.plan(FakeAPI(trades_used=1), con, TEAM, NOW)
+    assert e["trades_left"] == 3
+    ins = {t["in_id"] for t in e["trades"]}
+    assert len(e["trades"]) <= 3
+    assert 24 not in ins  # injured: projected 0
+    assert {21, 22, 23} <= ins
+    assert e["plan"]["cost"] <= 90.0
+    assert e["gain_xp"] > 0
+
+
+def test_form_window_is_last_five_matchdays(con):
+    assert agent.recent_form(con)[21] == 30.0
+
+
+def test_no_trades_left_keeps_the_squad(con):
+    e = agent.plan(FakeAPI(trades_used=4), con, TEAM, NOW)
+    assert e["trades"] == []
+    assert e["gain_xp"] == 0
+    assert e["decision"].startswith("would keep")
+
+
+def test_does_nothing_unless_trades_are_open(con):
+    api = FakeAPI(status_id=2)
+    e = agent.plan(api, con, TEAM, NOW)
+    assert e["decision"].startswith("none")
+    assert api.calls == [config_url()]
+
+
+def test_journal_written_outside_repo(tmp_path, con):
+    e = agent.plan(FakeAPI(), con, TEAM, NOW)
+    path = agent.journal(tmp_path, e)
+    assert path.parent == tmp_path / "journal" / "agent"
+    assert json.loads(path.read_text())["plan"]["roster_body"]["formation_id"]
+
+
+@pytest.mark.parametrize("mode", ["live", "write", "on", ""])
+def test_kill_switch_refuses_anything_but_off_and_dry_run(monkeypatch, mode):
+    monkeypatch.setenv("EL_AGENT_MODE", mode)
+    with pytest.raises(agent.Refused):
+        agent.mode_from_env()
+
+
+def test_off_by_default_makes_no_calls(monkeypatch):
+    monkeypatch.delenv("EL_AGENT_MODE", raising=False)
+    monkeypatch.setattr(agent, "load_dotenv", lambda *a, **k: None)
+    monkeypatch.setattr(agent, "FantasyFetcher", lambda **k: pytest.fail("fetcher built while off"))
+    assert agent.main([]) == 0
+
+
+def test_brief_report_names_no_players(con, capsys, tmp_path):
+    e = agent.plan(FakeAPI(), con, TEAM, NOW)
+    agent._report(e, tmp_path / "j.json", brief=True)
+    out = capsys.readouterr().out
+    assert out.startswith("[xp] matchday 18: ") and out.count("\n") == 1
+    assert "P " not in out and "j.json" not in out
+    agent._report(e, tmp_path / "j.json")
+    assert "P " in capsys.readouterr().out  # the full report, for local runs
+
+
+def test_teams_from_env(monkeypatch):
+    monkeypatch.setenv("EL_AGENT_TEAMS", "1:xp, 2:heat,3:value")
+    assert agent.teams_from_env() == [(1, "xp"), (2, "heat"), (3, "value")]
+    monkeypatch.setenv("EL_AGENT_TEAMS", "1:xp,2:yolo")
+    with pytest.raises(agent.Refused):
+        agent.teams_from_env()
+    monkeypatch.delenv("EL_AGENT_TEAMS")
+    monkeypatch.setenv("EL_AGENT_TEAM_ID", "7")
+    assert agent.teams_from_env() == [(7, "xp")]
+
+
+def test_new_team_plan_makes_no_team_calls(con):
+    api = FakeAPI()
+    e = agent.plan(api, con, None, NOW, "heat", budget=90.0)
+    assert not any("fantasy-teams" in u for u in api.calls)
+    assert e["team"] == "new" and e["plan"]["cost"] <= 90.0
+    assert e["params"]["lambda"] > 0
+
+
+def test_expected_rise_follows_the_price_rule():
+    assert agent.expected_rise("G", 10.0, 36.0, 1.0) == pytest.approx((36 - 11) / 25)
+    assert agent.expected_rise("G", 10.0, 36.0, 0.0) == pytest.approx(-0.1)
+    assert agent.expected_rise("HC", 10.0, 14.0, 1.0) == pytest.approx(4 / 40)
+
+
+def test_variance_shrinks_towards_position():
+    stats = {
+        1: {"form": 10.0, "played": 10.0, "var": 400.0, "n": 5},
+        2: {"form": 10.0, "played": 10.0, "var": 0.0, "n": 5},
+    }
+    pool = agent.pool_from([listed(1, "G", "A", 8), listed(2, "G", "B", 8), listed(3, "G", "C", 8)], stats)
+    v = {p.id: p.var for p in pool}
+    assert v[1] == pytest.approx((5 * 400 + 5 * 200) / 10)  # position mean 200
+    assert v[2] == pytest.approx((0 + 5 * 200) / 10)
+    assert v[3] == pytest.approx(200)  # no history: the position's
+
+
+def test_shares_at_most_four_players_with_our_other_teams(con):
+    """The best squad is the current one plus the market's best; another team of ours holds 8 of
+    those, so the plan may keep only 4 of them."""
+    other = {1, 2, 3, 4, 5, 6, 7, 8}
+    e = agent.plan(FakeAPI(), con, None, NOW, "xp", budget=200.0, others=[other])
+    assert e["shared"] == [4]
+
+
+def test_never_forced_to_trade_away_existing_overlap(con):
+    other = {i for i, _ in SQUAD}  # identical squads already
+    e = agent.plan(FakeAPI(trades_used=4), con, TEAM, NOW, "xp", others=[other])
+    assert e["shared_cap"] == [11] and e["trades"] == []
+
+
+def test_the_line_up_as_set_is_journalled(con):
+    # Court positions 1-6 score in full; the notice compares them with the plan.
+    e = agent.plan(FakeAPI(), con, TEAM, NOW)
+    assert e["lineup"] == {"captain": "P 2", "full": sorted(f"P {i}" for i in range(1, 7))}
+
+
+class BetweenTurns(FakeAPI):
+    """Turn 2 of 2 is next. Ids 1 and 2 (in the six, 2 captain) and 7 (bench) played turn 1 and scored
+    2, 30 and 40; everyone else plays turn 2 and projects 10."""
+
+    def __init__(self, scores=((1, 2.0), (2, 30.0), (7, 40.0))):
+        super().__init__(status_id=3)
+        self.routes[config_url()] |= {"current_round": {"number": 2}}
+        self.routes[players_url(MD)] = [
+            dict(x, round={"number": 1 if x["id"] in (1, 2, 7) else 2}) for x in PLAYERS
+        ]
+        for i in (1, 2, 7):
+            self.routes[trend_url(i)] = {
+                "trend": [{"fantasy_pts": s, "matchday": {"id": MD}} for j, s in scores if j == i]
+            }
+
+
+def test_between_turns_a_poor_early_score_is_benched_and_the_good_captain_kept(con):
+    api, scores = BetweenTurns(), {}
+    e = agent.plan(api, con, TEAM, NOW, scores=scores)
+    assert e["decision"] == "would set the line-up for turn 2" and e["trades"] == []
+    assert "P 1" in e["plan"]["bench"]  # scored 2; a turn-2 player projects 10
+    assert e["plan"]["captain"] == "P 2"  # 30 is in: better than any 10 still to come
+    assert "P 7" in e["plan"]["bench"]  # his 40 came on the bench: too late to promote him
+    assert e["scores"] == {"P 1": 2.0, "P 2": 30.0, "P 7": 40.0}
+    assert e["gain_xp"] == pytest.approx(4.0)  # 2 -> 1 on the bench, a 10 from half to full: -1 + 5
+    # The second team reuses the scores already read.
+    agent.plan(api, con, TEAM, NOW, scores=scores)
+    assert sum(u == trend_url(1) for u in api.calls) == 1
+
+
+def test_between_turns_odds_against_the_score_not_the_projection(con):
+    con.execute("update fantasy_points set fantasy_pts = 9 where player_id = 8")  # beats 2, not promoted
+    e = agent.plan(BetweenTurns(), con, TEAM, NOW)
+    odds = {o["player"]: o for o in e["odds"]}
+    assert set(odds) == {"P 1", "P 2"}  # P 7 played on the bench: no call to make
+    assert odds["P 1"]["benched"] and odds["P 1"]["scored"] == 2.0 and odds["P 1"]["chance"] == 1.0
+    assert not odds["P 2"]["benched"] and odds["P 2"]["chance"] == 0.0  # a sure 10 never beats 30
+    assert odds["P 2"]["vs"] in {"P 8", "P 9", "P 10"}  # still to play, on the bench
+    six = {*e["plan"]["starters"], e["plan"]["sixth"]}
+    assert odds["P 1"]["vs"] in six - {"P 3", "P 4", "P 5", "P 6"}  # the one promoted in his place
+
+
+def test_between_turns_without_scores_played_stay_put_and_the_injured_still_go(con):
+    # Projections that would move them if they could: 1 and the captain 2 low, 7 (bench) high.
+    con.execute("update fantasy_points set fantasy_pts = 1 where player_id in (1, 2)")
+    con.execute("update fantasy_points set fantasy_pts = 50 where player_id = 7")
+    api = BetweenTurns(scores=[])
+    api.routes[players_url(MD)] = [dict(x, is_injured=x["id"] == 3) for x in api.routes[players_url(MD)]]
+    e = agent.plan(api, con, TEAM, NOW)
+    pl = e["plan"]
+    six = {*pl["starters"], pl["sixth"]}
+    assert {"P 1", "P 2"} <= six and pl["captain"] == "P 2" and "P 7" in pl["bench"]
+    assert "P 3" in pl["bench"]  # injured, still to play: benched all the same
+    assert e["unscored"] == ["P 1", "P 2", "P 7"] and e["odds"] == []
+    assert e["decision"] == "would set the line-up for turn 2 (turn 1 scores missing for 3: left in place)"
+
+
+def test_chance_to_beat_counts_not_playing_as_zero():
+    p = Player(id=1, name="x", pos="G", club="A", price=5, xp=5.0, var=100.0)  # form 10 at p_play 0.5
+    assert agent.chance_to_beat(p, 0.5, 10.0) == pytest.approx(0.25)
+    assert agent.chance_to_beat(p, 0.5, -5.0) == pytest.approx(0.5 * 0.9332 + 0.5, abs=1e-4)
+    assert agent.chance_to_beat(p, 0.0, 3.0) == 0.0

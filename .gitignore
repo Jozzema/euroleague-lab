@@ -1,0 +1,24 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.ruff_cache/
+
+# Local payload dumps and backups
+payloads/
+backups/
+*.dump
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
+
+# Local working notes and assistant settings
+CLAUDE.md
+CLAUDE.local.md
+.claude/

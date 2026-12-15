@@ -1,0 +1,78 @@
+name: fantasy
+# Unattended runs, started by the scheduler in Supabase (sql/supabase/001_scheduler.sql); GitHub's
+# cron below is only a late fallback for the daily run.
+#   snapshot: ownership, P(playing), injuries as of now; publish the turn locks
+#   daily:    points history, snapshot, then the agent's dry-run plans
+#   prelock:  snapshot, then the agent's plans (shortly before a turn locks)
+# After a plan, a notice goes to a private desk issue when the suggested moves changed (notice.py).
+# Repository variables: EL_LIVE=on is the master switch (unset: nothing runs); EL_AGENT_MODE only
+# allows off / dry-run, so the agent never writes to the game.
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        type: choice
+        options: [snapshot, daily, prelock]
+        default: snapshot
+  schedule:
+    - cron: "30 9 * * *" # fallback daily, 10:30-11:30 Madrid
+
+concurrency:
+  group: fantasy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    if: vars.EL_LIVE == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      JOB: ${{ inputs.job || 'daily' }}
+      EL_DATA_DIR: ${{ github.workspace }}/../data
+      EL_FANTASY_TOKEN: ${{ secrets.EL_FANTASY_TOKEN }}
+      EL_AGENT_TEAMS: ${{ secrets.EL_AGENT_TEAMS }}
+      EL_AGENT_MODE: ${{ vars.EL_AGENT_MODE || 'off' }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+      PYTHONDONTWRITEBYTECODE: "1"
+      RUN_TAG: ${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv venv -p 3.12 .venv && uv pip install -p .venv -e .
+      - name: pull fantasy archive
+        run: .venv/bin/python -m euroleague_lab.sync pull --latest-trends
+      - name: points history
+        if: env.JOB == 'daily'
+        run: .venv/bin/python -m euroleague_lab.fantasy history --max-calls 600
+      - name: snapshot
+        run: .venv/bin/python -m euroleague_lab.fantasy snapshot
+      - name: publish turn locks
+        run: .venv/bin/python -m euroleague_lab.live locks
+      - name: agent (dry-run)
+        if: env.JOB != 'snapshot'
+        run: |
+          .venv/bin/python -m euroleague_lab.build
+          .venv/bin/python -m euroleague_lab.agent --brief
+      - name: notice to the desk
+        # Posts the plans as a comment on a private issue (secrets EL_DESK_ISSUE, its URL, and
+        # EL_DESK_TOKEN, a token that can only comment there), only when the actions changed. Both are
+        # secrets so the public log shows neither; the plans themselves only go to the issue.
+        # A failed post fails the step (GitHub emails) and isn't recorded, so the next run tries again.
+        if: env.JOB != 'snapshot'
+        env:
+          GH_TOKEN: ${{ secrets.EL_DESK_TOKEN }}
+          DESK_ISSUE: ${{ secrets.EL_DESK_ISSUE }}
+        run: |
+          if [ -z "$GH_TOKEN" ] || [ -z "$DESK_ISSUE" ]; then echo "no desk secrets: notice skipped"; exit 0; fi
+          .venv/bin/python -m euroleague_lab.notice --out "$RUNNER_TEMP/notice.md"
+          if [ -s "$RUNNER_TEMP/notice.md" ]; then
+            gh issue comment "$DESK_ISSUE" --body-file "$RUNNER_TEMP/notice.md" > /dev/null
+            .venv/bin/python -m euroleague_lab.notice --record "$RUNNER_TEMP/notice.md"
+          fi
+      - name: push to archive
+        if: always()
+        run: .venv/bin/python -m euroleague_lab.sync push

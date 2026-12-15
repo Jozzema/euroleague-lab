@@ -1,0 +1,36 @@
+[project]
+name = "euroleague-lab"
+version = "0.0.1"
+description = "Data, models and an optimiser for the EuroLeague Fantasy Challenge"
+requires-python = ">=3.12"
+dependencies = [
+    "requests>=2.32,<3",
+    "psycopg[binary]>=3.2,<4",
+    "python-dotenv>=1.0,<2",
+    "duckdb>=1.1,<2",
+    "numpy>=1.26",
+    "scipy>=1.13",
+]
+
+[project.optional-dependencies]
+analysis = ["pandas>=2.2"]
+dashboard = ["streamlit>=1.40"]
+dev = ["ruff>=0.6", "pytest>=8"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,508 @@
+"""The team agent, dry-run only (docs/technical-note.md, section 6).
+
+    python -m euroleague_lab.agent                            # plan every team in EL_AGENT_TEAMS
+    python -m euroleague_lab.agent --new heat --budget 104.8  # squad for a team not created yet
+
+EL_AGENT_TEAMS lists the agent's teams and each one's objective, e.g. "123:xp,456:heat,789:value"
+(technical note, section 4): xp = expected points, heat = round prize (Haugh & Singal mean-variance
+relative to the field), value = expected points plus expected price rises.
+
+Reads the game (GET only, through the fantasy fetcher), projects each player, and asks the optimiser
+for the best squad reachable with the trades left this matchday. It writes a journal entry (what it
+would do, the expected gain, the inputs) under <EL_DATA_DIR>/journal/agent/, and nothing to the game.
+
+EL_AGENT_MODE in .env is the kill switch: "off" (default) does nothing, "dry-run" plans and journals.
+Any other value is refused: nothing in this repository writes to the game.
+"""
+
+import argparse
+import json
+import math
+import os
+import sys
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import duckdb
+from dotenv import load_dotenv
+
+from euroleague_lab.config import REPO, data_dir
+from euroleague_lab.fantasy import (
+    FantasyFetcher,
+    TokenExpired,
+    config_url,
+    players_url,
+    session,
+    trend_url,
+    url,
+)
+from euroleague_lab.fetch import RateLimited
+from euroleague_lab.squad import Infeasible, Player, Squad, Value, buy_low, expected_points, heat_check, solve
+
+MODES = ("off", "dry-run")
+POSITION = {"Guard": "G", "Forward": "F", "Center": "C", "Head Coach": "HC"}
+FORM_WINDOW = 5  # matchdays in the baseline projection
+VAR_WINDOW = 10  # matchdays for each player's variance
+VAR_PRIOR = 5  # pseudo-matchdays of his position's variance mixed in (shrinkage)
+# heat: the round's winning score is taken as Z standard deviations above our own expected score.
+# Hand-set until the matchday leaderboard is read; lambda follows from it (see objective()).
+Z_WIN = 3.5
+VALUE_HORIZON = 10  # value: matchdays a credit gained now keeps buying points. Hand-set
+OBJECTIVES = ("xp", "heat", "value")
+# Diversification (decided 2026-12-13): our teams share at most this many players with each other.
+MAX_SHARED = 4
+# league_statuses in /games/7/config (observed 2026-12-13)
+STATUS = {
+    1: "trades_open",
+    2: "matches_in_progress",
+    3: "substitutions_open",
+    4: "calculation_in_progress",
+    5: "matchday_ended",
+    6: "inactive",
+}
+
+
+class Refused(Exception):
+    """A setting the agent won't run with."""
+
+
+def team_url(team_id: int, matchday_id: int) -> str:
+    return url(f"/fantasy-teams/{team_id}/matchdays/{matchday_id}")
+
+
+def roster_url(team_id: int, matchday_id: int) -> str:
+    return url(f"/fantasy-teams/{team_id}/matchdays/{matchday_id}/roster")
+
+
+def _get(fetcher, u: str) -> dict:
+    http, content = fetcher.get(u)
+    if http != 200:
+        raise RuntimeError(f"HTTP {http} for {u}")
+    body = json.loads(content)
+    return body.get("data", body)
+
+
+def player_stats(con) -> dict[int, dict]:
+    """Per player, from the last finished matchdays: mean points over the last FORM_WINDOW (0 when he
+    didn't play, as the game's trend counts it), mean when he played, and variance over VAR_WINDOW."""
+    rows = con.execute(
+        """
+        with last as (select max(matchday) m from fantasy_points)
+        select player_id,
+               avg(fantasy_pts) filter (where matchday > last.m - ?),
+               avg(fantasy_pts) filter (where matchday > last.m - ? and fantasy_pts <> 0),
+               var_samp(fantasy_pts) filter (where matchday > last.m - ?),
+               count(*) filter (where matchday > last.m - ?)
+        from fantasy_points, last
+        group by player_id
+        """,
+        [FORM_WINDOW, FORM_WINDOW, VAR_WINDOW, VAR_WINDOW],
+    ).fetchall()
+    return {
+        pid: {"form": form or 0.0, "played": played, "var": var, "n": n} for pid, form, played, var, n in rows
+    }
+
+
+def recent_form(con) -> dict[int, float]:
+    return {pid: s["form"] for pid, s in player_stats(con).items()}
+
+
+def expected_rise(pos: str, price: float, mu_played: float, p_play: float) -> float:
+    """The game's price rule in expectation (game-rules.md): (points - 1.1 price)/25 if he plays,
+    -0.1 if not; coaches (points - price)/40. Rounding and the 4.0 floor ignored."""
+    if pos == "HC":
+        return (mu_played - price) / 40
+    return p_play * (mu_played - 1.1 * price) / 25 - (1 - p_play) * 0.1
+
+
+def p_playing(p: dict) -> float:
+    """The game's probability of playing; 0 if injured, 1 if not given."""
+    if p.get("is_injured"):
+        return 0.0
+    v = p.get("probability_of_playing")
+    return 1.0 if v is None else float(v)
+
+
+def chance_to_beat(p: Player, p_play: float, score: float) -> float:
+    """P(he scores more than `score`): if he plays (p_play), normal around his form (xp / p_play) with
+    his variance; if he doesn't, 0 points."""
+    beat = 0.0
+    if p_play > 0:
+        mu, sd = p.xp / p_play, math.sqrt(p.var)
+        beat = float(mu > score) if sd == 0 else 0.5 * math.erfc((score - mu) / (sd * math.sqrt(2)))
+    return p_play * beat + (1 - p_play) * float(score < 0)
+
+
+def pool_from(players: list[dict], stats: dict[int, dict]) -> list[Player]:
+    """Baseline projection: recent form x probability of playing (technical note, 3.2), plus each
+    player's variance (shrunk towards his position's), ownership and expected price change."""
+    rows = [(p, POSITION[p["position"]["name"]], p_playing(p), stats.get(p["id"], {})) for p in players]
+
+    by_pos: dict[str, list[float]] = {}
+    for _, pos, _, s in rows:
+        if s.get("var") is not None:
+            by_pos.setdefault(pos, []).append(s["var"])
+    pos_var = {pos: sum(v) / len(v) for pos, v in by_pos.items()}
+
+    pool = []
+    for p, pos, p_play, s in rows:
+        n, var = s.get("n") or 0, s.get("var")
+        prior = pos_var.get(pos, 0.0)
+        var = prior if var is None else (n * var + VAR_PRIOR * prior) / (n + VAR_PRIOR)
+        price = float(p["quotation"])
+        form = s.get("form") or 0.0
+        played = s.get("played")
+        pool.append(
+            Player(
+                id=p["id"],
+                name=f"{p['first_name']} {p['last_name']}",
+                pos=pos,
+                club=p["team"]["abbreviation"],
+                price=price,
+                xp=round(form * p_play, 2),
+                var=round(var, 2),
+                own=float(p.get("popularity") or 0.0),
+                rise=round(expected_rise(pos, price, form if played is None else played, p_play), 3),
+            )
+        )
+    return pool
+
+
+def squad_var(s: Squad) -> float:
+    """Variance of the matchday score with independent players: slot weight squared times variance."""
+    w = {p.id: 1.0 for p in (*s.starters, s.sixth, s.coach)} | {p.id: 0.25 for p in s.bench}
+    w[s.captain.id] = 4.0
+    return sum(w[p.id] * p.var for p in s.players)
+
+
+def objective(name: str, pool: list[Player], budget: float) -> tuple[Value, dict]:
+    """The team's value function, and its parameters for the journal."""
+    if name == "xp":
+        return expected_points, {}
+    if name == "heat":
+        # Win if F > b. P = Phi((mu - b) / sigma); at the expected-points squad, maximising it is to
+        # first order maximising mu + lambda * sigma^2 with lambda = (b - mu) / (2 sigma^2) = z / (2 sigma).
+        base = solve(pool, budget)
+        sigma = squad_var(base) ** 0.5
+        lam = round(Z_WIN / (2 * sigma), 4)
+        return heat_check(lam), {"lambda": lam, "z": Z_WIN, "sigma_xp_squad": round(sigma, 1)}
+    if name == "value":
+        # kappa: points a credit buys per matchday (the budget's shadow price, over 5 credits) times the
+        # matchdays it keeps buying them.
+        step = 5.0
+        per_md = (solve(pool, budget + step).xp - solve(pool, budget).xp) / step
+        kappa = round(per_md * VALUE_HORIZON, 3)
+        return buy_low(kappa), {"kappa": kappa, "points_per_credit": round(per_md, 3)}
+    raise Refused(f"unknown objective {name!r}: one of {OBJECTIVES}")
+
+
+def _describe(s: Squad) -> dict:
+    return {
+        "formation_id": s.formation_id,
+        "captain": s.captain.name,
+        "starters": [p.name for p in s.starters],
+        "sixth": s.sixth.name,
+        "bench": [p.name for p in s.bench],
+        "coach": s.coach.name,
+        "cost": s.cost,
+        "xp": round(s.xp, 2),
+        "sd": round(squad_var(s) ** 0.5, 1),
+        "own_mean": round(sum(p.own for p in s.players) / 11, 3),
+        "rise": round(sum(p.rise for p in s.players), 2),
+        "roster_body": s.roster_body(),
+    }
+
+
+def _lineup(roster_players: list[dict], by_id: dict[int, Player]) -> dict:
+    """The line-up as set in the game: captain and the six who score in full (court positions 1-6)."""
+    name = lambda i: by_id[i].name if i in by_id else str(i)  # noqa: E731
+    return {
+        "captain": next((name(p["id"]) for p in roster_players if p.get("is_captain")), None),
+        "full": sorted(name(p["id"]) for p in roster_players if 1 <= int(p.get("court_position") or 0) <= 6),
+    }
+
+
+def plan(
+    fetcher,
+    con,
+    team_id: int | None,
+    now: datetime,
+    objective_name: str = "xp",
+    budget: float | None = None,
+    others: list[set[int]] = (),
+    scores: dict[int, float | None] | None = None,
+) -> dict:
+    """One planning pass for one team. Returns the journal entry. With team_id None, plans a new team
+    with `budget` (no team calls). `others` are our other teams' squads: the plan shares at most
+    MAX_SHARED players with each (or no more than it already does). Between turns it re-sets the
+    line-up instead (`scores` caches the points already scored, shared across teams)."""
+    config = _get(fetcher, config_url())
+    md = config["current_matchday"]
+    entry = {
+        "at": now.astimezone(UTC).isoformat(timespec="seconds"),
+        "mode": "dry-run",
+        "team": "new" if team_id is None else "agent",
+        "objective": objective_name,
+        "matchday_id": md["id"],
+        "matchday": md["number"],
+        "status": STATUS.get(config.get("status_id"), config.get("status_id")),
+    }
+    if entry["status"] == "substitutions_open" and team_id is not None:
+        cache = {} if scores is None else scores
+        return _between_turns(fetcher, con, team_id, config, entry, objective_name, cache)
+    if entry["status"] != "trades_open":
+        entry["decision"] = "none: trades are not open"
+        return entry
+
+    if team_id is None:
+        current, trades_left = [], None
+    else:
+        team = _get(fetcher, team_url(team_id, md["id"]))
+        roster = _get(fetcher, roster_url(team_id, md["id"]))
+        current = [p["id"] for p in roster.get("players") or []]
+        lineup = roster.get("players") or []
+        trades_left = int(team["max_num_trades_per_matchday"]) - int(team.get("trades") or 0)
+        budget = float(team["credits"])
+    players = _get(fetcher, players_url(md["id"]))
+    pool = pool_from(players, player_stats(con))
+    by_id = {p.id: p for p in pool}
+    value, params = objective(objective_name, pool, budget)
+    entry |= {
+        "params": params,
+        "budget": budget,
+        "trades_left": trades_left,
+        "current": [by_id[i].name if i in by_id else i for i in current],
+        "current_cost": round(sum(by_id[i].price for i in current if i in by_id), 1),
+    }
+    if team_id is not None:
+        entry["lineup"] = _lineup(lineup, by_id)
+
+    overlap = [(o, max(MAX_SHARED, len(o & set(current)))) for o in others]
+    entry["shared_cap"] = [k for _, k in overlap]
+    try:
+        if current:
+            keep = solve([by_id[i] for i in current if i in by_id], budget=1e9, value=value)
+            entry["keep"] = _describe(keep)
+            best = solve(pool, budget, current=current, max_changes=trades_left, value=value, overlap=overlap)
+        else:
+            keep = None
+            best = solve(pool, budget, value=value, overlap=overlap)
+    except Infeasible as e:
+        entry["decision"] = f"none: infeasible ({e})"
+        return entry
+
+    out = [i for i in current if i not in {p.id for p in best.players}]
+    inc = [p for p in best.players if p.id not in set(current)]
+    entry["plan"] = _describe(best)
+    entry["shared"] = [len(o & {p.id for p in best.players}) for o in others]
+    entry["trades"] = [
+        {
+            "out": by_id[o].name,
+            "out_id": o,
+            "out_price": by_id[o].price,
+            "in": i.name,
+            "in_id": i.id,
+            "in_price": i.price,
+        }
+        for o, i in zip(out, inc, strict=False)
+    ]
+    entry["gain_xp"] = round(best.xp - (keep.xp if keep else 0.0), 2)
+    entry["decision"] = (
+        "would save the plan" if (out or keep is None) else "would keep the squad, set line-up"
+    )
+    return entry
+
+
+def turn_score(fetcher, player_id: int, matchday_id: int) -> float | None:
+    """His points so far this matchday from the game's points history; None if not there yet."""
+    for row in _get(fetcher, trend_url(player_id)).get("trend") or []:
+        if (row.get("matchday") or {}).get("id") == matchday_id:
+            return float(row["fantasy_pts"])
+    return None
+
+
+def _lineup_xp(roster_players: list[dict], by_id: dict[int, Player]) -> float:
+    """The line-up as set, valued like Squad.xp: the six and the coach in full, the captain twice, the
+    bench at half."""
+    total = 0.0
+    for r in roster_players:
+        p, cp = by_id[r["id"]], int(r.get("court_position") or 0)
+        total += p.xp * (0.5 if 7 <= cp <= 10 else 1.0) + (p.xp if r.get("is_captain") else 0.0)
+    return total
+
+
+def _between_turns(fetcher, con, team_id, config, entry, objective_name, scores) -> dict:
+    """After a turn: the best line-up of our own 11 for what's left. Who already played is valued at
+    his actual score (no variance left) and can only be kept or benched (game-rules.md)."""
+    md = config["current_matchday"]
+    turn = int((config.get("current_round") or {}).get("number") or 0)
+    entry["turn"] = turn
+    team = _get(fetcher, team_url(team_id, md["id"]))
+    roster = _get(fetcher, roster_url(team_id, md["id"])).get("players") or []
+    players = _get(fetcher, players_url(md["id"]))
+    turn_of = {p["id"]: (p.get("round") or {}).get("number") for p in players}
+    pool = pool_from(players, player_stats(con))
+    by_id = {p.id: p for p in pool}
+    value, params = objective(objective_name, pool, float(team["credits"]))
+    entry |= {"params": params, "budget": float(team["credits"]), "trades_left": 0}
+    entry["current"] = [by_id[r["id"]].name if r["id"] in by_id else r["id"] for r in roster]
+    entry["lineup"] = _lineup(roster, by_id)
+    if any(r["id"] not in by_id for r in roster):
+        entry["decision"] = "none: a player of ours is missing from the players list"
+        return entry
+
+    played, done, fixed = {}, {}, []
+    for r in roster:
+        p = by_id[r["id"]]
+        if p.pos == "HC" or not turn_of.get(p.id) or turn_of[p.id] >= turn:
+            continue
+        if p.id not in scores:
+            scores[p.id] = turn_score(fetcher, p.id, md["id"])
+        cp = int(r.get("court_position") or 0)
+        played[p.id] = (1 <= cp <= 6, bool(r.get("is_captain")))
+        if scores[p.id] is None:
+            fixed.append(p.id)  # no score yet: he stays where he is
+        else:
+            done[p.id] = replace(p, xp=scores[p.id], var=0.0)
+    ours = {r["id"]: done.get(r["id"], by_id[r["id"]]) for r in roster}
+    entry["scores"] = {ours[i].name: ours[i].xp for i in done}
+    if fixed:
+        entry["unscored"] = [ours[i].name for i in fixed]
+    try:
+        best = solve(list(ours.values()), budget=1e9, value=value, played=played, fixed=fixed)
+    except Infeasible as e:
+        entry["decision"] = f"none: infeasible ({e})"
+        return entry
+    entry["plan"] = _describe(best)
+    entry["trades"] = []
+    entry["gain_xp"] = round(best.xp - _lineup_xp(roster, ours), 2)
+    entry["odds"] = _odds(roster, ours, done, {p["id"]: p_playing(p) for p in players}, best)
+    entry["decision"] = f"would set the line-up for turn {turn}"
+    if fixed:
+        entry["decision"] += f" (turn {turn - 1} scores missing for {len(fixed)}: left in place)"
+    return entry
+
+
+def _odds(roster: list[dict], ours: dict[int, Player], done: dict[int, Player], p_play: dict, best) -> list:
+    """For each of our six who has played: the chance that a bench player still to play beats his
+    score. If the plan benches him, against those it promotes; otherwise against the whole bench."""
+    cp = {r["id"]: int(r.get("court_position") or 0) for r in roster}
+    six = {p.id for p in (*best.starters, best.sixth)}
+    waiting = [p for i, p in ours.items() if 7 <= cp[i] <= 10 and i not in done]
+    out = []
+    for i, p in done.items():
+        if not 1 <= cp[i] <= 6:
+            continue
+        benched = i not in six
+        rivals = [q for q in waiting if q.id in six] if benched else waiting
+        if not rivals:
+            continue
+        chance = {q.id: chance_to_beat(q, p_play.get(q.id, 1.0), p.xp) for q in rivals}
+        q = max(rivals, key=lambda q: chance[q.id])
+        odds = round(chance[q.id], 2)
+        out.append({"player": p.name, "scored": p.xp, "benched": benched, "vs": q.name, "chance": odds})
+    return out
+
+
+def journal(root: Path, entry: dict) -> Path:
+    stamp = entry["at"].replace(":", "").replace("-", "").replace("+0000", "Z")
+    name = f"{entry['matchday_id']}_{entry['team']}_{entry['objective']}_{stamp}.json"
+    path = root / "journal" / "agent" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(entry, indent=1, ensure_ascii=False))
+    return path
+
+
+def mode_from_env() -> str:
+    mode = os.environ.get("EL_AGENT_MODE", "off")
+    if mode not in MODES:
+        raise Refused(f"EL_AGENT_MODE={mode!r}: only {MODES} are allowed until the write path is confirmed")
+    return mode
+
+
+def teams_from_env() -> list[tuple[int, str]]:
+    """EL_AGENT_TEAMS="id:objective,..."; EL_AGENT_TEAM_ID alone means one expected-points team."""
+    raw = os.environ.get("EL_AGENT_TEAMS")
+    if not raw:
+        tid = os.environ.get("EL_AGENT_TEAM_ID")
+        return [(int(tid), "xp")] if tid else []
+    teams = []
+    for item in raw.split(","):
+        tid, _, obj = item.strip().partition(":")
+        if obj not in OBJECTIVES:
+            raise Refused(f"EL_AGENT_TEAMS: unknown objective {obj!r} (one of {OBJECTIVES})")
+        teams.append((int(tid), obj))
+    return teams
+
+
+def _report(entry: dict, path: Path, brief: bool = False):
+    head = f"[{entry['objective']}] matchday {entry['matchday']}: {entry['decision']}"
+    if brief:
+        n = len(entry.get("trades", []))
+        print(head + (f" ({n} transfers, {entry['gain_xp']:+.1f})" if "plan" in entry else ""))
+        return
+    print(head)
+    for t in entry.get("trades", []):
+        print(f"  out {t['out']:<24} in {t['in']}")
+    if "plan" in entry:
+        pl = entry["plan"]
+        print(
+            f"  xp {pl['xp']:.1f}, gain {entry['gain_xp']:+.1f}; captain {pl['captain']}; cost {pl['cost']}"
+        )
+        print(f"  starters {', '.join(pl['starters'])}; sixth {pl['sixth']}")
+        print(f"  bench {', '.join(pl['bench'])}; coach {pl['coach']}")
+        print(f"  shared with our other teams: {entry.get('shared')}")
+    print(f"  journal: {path}")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--new", choices=OBJECTIVES, help="plan a squad for a team not created yet")
+    ap.add_argument("--budget", type=float, help="budget for --new")
+    ap.add_argument("--brief", action="store_true", help="one line per team, no players (for public logs)")
+    args = ap.parse_args(argv)
+
+    load_dotenv(REPO / ".env")
+    try:
+        mode = mode_from_env()
+        teams = teams_from_env()
+    except Refused as e:
+        print(e, file=sys.stderr)
+        return 4
+    if mode == "off":
+        print("agent is off (EL_AGENT_MODE)")
+        return 0
+    if args.new and args.budget is None:
+        print("--new needs --budget", file=sys.stderr)
+        return 4
+    token = os.environ.get("EL_FANTASY_TOKEN")
+    if not token or not (teams or args.new):
+        print("EL_FANTASY_TOKEN and EL_AGENT_TEAMS must be set in .env", file=sys.stderr)
+        return 3
+    root = data_dir()
+    fetcher = FantasyFetcher(session=session(token), max_calls=60)
+    con = duckdb.connect(str(root / "warehouse.duckdb"), read_only=True)
+    runs = [(None, args.new)] if args.new else teams
+    try:
+        md = _get(fetcher, config_url())["current_matchday"]["id"]
+        squads = {
+            tid: {p["id"] for p in _get(fetcher, roster_url(tid, md)).get("players") or []}
+            for tid, _ in teams
+        }
+        scores: dict[int, float | None] = {}
+        for team_id, obj in runs:
+            others = [s for tid, s in squads.items() if tid != team_id and s]
+            entry = plan(fetcher, con, team_id, datetime.now(UTC), obj, args.budget, others, scores)
+            _report(entry, journal(root, entry), brief=args.brief)
+    except TokenExpired:
+        print("HTTP 401: the token in .env is missing or expired.", file=sys.stderr)
+        return 3
+    except RateLimited:
+        print("HTTP 429: stopped. Don't rerun for a while.", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
