@@ -22,3 +22,8 @@ backups/
 CLAUDE.md
 CLAUDE.local.md
 .claude/
+
+# Editor swap files (one of .env holds secrets)
+*.swp
+*.swo
+*~
