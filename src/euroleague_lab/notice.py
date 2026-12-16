@@ -102,6 +102,14 @@ def _between(e: dict) -> list[str]:
     return lines
 
 
+def _value(e: dict) -> list[str]:
+    """In a transfer window: the team's credits against its squad at today's prices."""
+    if e.get("current_cost") is None or e.get("budget") is None:
+        return []
+    spare = round(e["budget"] - e["current_cost"], 1)
+    return [f"- credits {e['budget']:g}; squad worth {e['current_cost']:g} at today's prices ({spare:+g})"]
+
+
 def _team(e: dict) -> list[str]:
     label = LABEL.get(e["objective"], e["objective"])
     acts = actions(e)
@@ -110,7 +118,8 @@ def _team(e: dict) -> list[str]:
     if not acts:
         done = e.get("scores")
         tail = f" Already scored: {', '.join(f'{k} {v:g}' for k, v in done.items())}." if done else ""
-        return [f"**{label}**: nothing to do. The team as set is the plan.{tail}", *_between(e), ""]
+        head = f"**{label}**: nothing to do. The team as set is the plan.{tail}"
+        return [head, *_between(e), *_value(e), ""]
     pl = e["plan"]
     n = len(acts.get("trades", []))
     head = f"**{label}**: "
@@ -123,6 +132,8 @@ def _team(e: dict) -> list[str]:
         )
     if n:
         lines.append(f"- credits: squad {pl['cost']} of {e['budget']}")
+    else:
+        lines += _value(e)
     was = (e.get("lineup") or {}).get("captain")
     lines.append(f"- captain **{pl['captain']}**" + (f" (now {was})" if "captain" in acts and was else ""))
     lines.append(f"- starters {', '.join(pl['starters'])}; sixth man {pl['sixth']}")

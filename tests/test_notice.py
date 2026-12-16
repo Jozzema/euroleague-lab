@@ -133,3 +133,13 @@ def test_between_turns_the_notice_gives_the_odds_and_who_had_no_score():
     assert "- no score yet for C: left where they are" in text
     quiet = entry() | {"turn": 2, "odds": odds[1:]}
     assert "best bench option H 8%" in notice.render([quiet], LOCKS, None)
+
+
+def test_in_a_transfer_window_the_notice_shows_credits_against_squad_value():
+    quiet = entry() | {"current_cost": 104.6}
+    text = notice.render([quiet], LOCKS, None)
+    assert "- credits 104.8; squad worth 104.6 at today's prices (+0.2)" in text
+    swap = entry(captain="B") | {"current_cost": 105.1}
+    assert "squad worth 105.1 at today's prices (-0.3)" in notice.render([swap], LOCKS, None)
+    turn2 = entry() | {"turn": 2}  # between turns there is no market
+    assert "squad worth" not in notice.render([turn2], LOCKS, None)
