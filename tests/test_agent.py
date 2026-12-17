@@ -256,3 +256,17 @@ def test_chance_to_beat_counts_not_playing_as_zero():
     assert agent.chance_to_beat(p, 0.5, 10.0) == pytest.approx(0.25)
     assert agent.chance_to_beat(p, 0.5, -5.0) == pytest.approx(0.5 * 0.9332 + 0.5, abs=1e-4)
     assert agent.chance_to_beat(p, 0.0, 3.0) == 0.0
+
+
+def test_model_projection_without_box_scores_falls_back_to_the_baseline_and_says_so(con, monkeypatch):
+    monkeypatch.setenv("EL_PROJECTION", "model")
+    players = [listed(1, "G", "AAA", 10)]
+    pool, name = agent.projected_pool(con, players, NOW)
+    assert name.startswith("baseline") and "no box scores" in name
+    assert [p.id for p in pool] == [1]
+
+
+def test_unknown_projection_is_refused(con, monkeypatch):
+    monkeypatch.setenv("EL_PROJECTION", "magic")
+    with pytest.raises(agent.Refused):
+        agent.projected_pool(con, [], NOW)

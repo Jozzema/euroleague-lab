@@ -126,30 +126,63 @@ The formulas in Section 1 are implemented as SQL macros (`fantasy_player_pts`, `
 and checked against every 2026-27 fantasy score (Section 5). This turns 19 seasons of box scores into
 fantasy scores, which is the training and backtest set for everything below.
 
-### 3.2 Expected points (designed; baseline in use)
+### 3.2 Expected points (model v1 built and backtested; switch pending)
 
-**Baseline in use.** The projection is the player's average over the last five
-matchdays times his probability of playing, $\hat f_i = \bar f_i^{(5)} \cdot \pi_i$. It ignores the
-opponent, home court and minutes; it is the benchmark the model must beat.
+**Baseline.** The player's average over the last five matchdays times his probability of playing,
+$\hat f_i = \bar f_i^{(5)} \cdot \pi_i$. It ignores the opponent, home court and minutes, and it is the
+benchmark the model must beat.
 
-**Model (phase 3).** A player's score is split into availability, minutes and a per-minute rate by
-PIR component:
+**Model v1** (`projection.py`). A player's score is split into availability, minutes and a per-minute
+rate, each with its own memory:
 
-$$E[f_i] = \pi_i \cdot E[\text{min}_i] \cdot \sum_{c} r_{ic}\,(1 + \text{adj}_{c}(\text{opp}, \text{home})) \;+\; 0.1\,E\big[|\text{PIR}_i|\,\text{won}\big],$$
+$$E[f_i] = \pi_i \cdot E[\text{min}_i] \cdot r_i \cdot a_{\text{opp}} \cdot h_{\text{home}} \cdot \big(1 + 0.1\,P(\text{won})\big)$$
 
-- $\pi_i$ is the probability of playing, from the game's own field and injury list.
-- $E[\text{min}_i]$ comes from recent minutes, shrunk towards the role's average.
-- $r_{ic}$ is his per-minute rate for component $c$ (points, rebounds, assists, missed shots,
-  turnovers, fouls…), shrunk towards his position's rate with weight set by minutes played.
-- $\text{adj}_c$ is the opponent and home effect on that component.
+- **Recency weighting.** A game's weight is $0.5^{\text{age}/H} \cdot d^{\,k}$, with the age counted in
+  the player's team's games and $k$ the season boundaries crossed. There is no separate prior: last
+  season is older data with less weight.
+- $E[\text{min}_i]$ uses the games he played, half-life $H_m$.
+- $r_i$ is PIR per minute, half-life $H_r$, shrunk towards the league's rate by $K$ pseudo-minutes: a
+  player with few minutes stays near the average, one with many is close to his own rate.
+- $a_{\text{opp}}$ is the PIR the opponent allows per game relative to the league (discounted, shrunk);
+  $h$ is the league's PIR per minute at home or away relative to all.
+- **Spread.** The variance of his game PIR around his expected PIR (expected minutes, so the swings in
+  minutes count), shrunk towards the league's. With $\pi_i$, the variance of $f_i$ is
+  $\pi\sigma^2 + \pi(1-\pi)\mu^2$.
+- $\pi_i$ is the game's own probability of playing (0 if injured) times how often he plays when he is
+  in the box score (discounted like minutes), because the game's flag says nothing of a coach's choices:
+  a healthy player who sits out every game stays near 0. In backtests of past matchdays, where the
+  flag isn't served, $\pi_i$ is the discounted share of matchdays played.
 
-**Coach.** Coach points are a function of the final margin only. A game-result model gives the margin
-as roughly $m \sim N(\mu, \sigma^2)$ with $\mu$ from team ratings and home court, and
+**Team ratings and coaches.** A margin rating per team (Elo-like): the expected margin is
+$R_{\text{home}} - R_{\text{away}} + \text{edge}$. After each game both ratings move by $k$ times the
+surprise, and each summer they shrink towards 0 by a carry factor. The margin is
+$m \sim N(\mu, \sigma^2)$, which gives $P(\text{won})$ for the win bonus and the coach's points over
+the six margin buckets of Section 1:
 
-$$E[c] = \sum_{b} c_b \,P(m \in b),$$
+$$E[c] = \sum_{b} c_b \,P(m \in b).$$
 
-over the six margin buckets $b$ of Section 1. The same model gives $P(\text{won})$ for the players'
-win bonus.
+A coach is modelled as his team's result, not as a person with his own record.
+
+**Parameters, by sensitivity analysis** on 2023-24 to 2025-26 (106 regular-season rounds, 21,493
+player-games, walk-forward). A joint grid of the four main parameters (960 combinations), then
+one-at-a-time sweeps. The error surface is flat near the optimum, and each value is the middle of its
+plateau rather than the single best point:
+
+| Parameter | Plateau (RMSE within 0.005 of best) | Value |
+|---|---|---|
+| Half-life, minutes $H_m$ | 5–8 games | 6 |
+| Half-life, PIR per minute $H_r$ | 50–200 games | 80 |
+| Season-boundary discount $d$ | 0.2–0.3 | 0.3 |
+| Shrinkage $K$ | 25–100 minutes | 50 |
+| Opponent: half-life, shrinkage | 20–80 games; 5–20 games | 40; 10 |
+| Ratings: $k$, summer carry | 0.05–0.08; 0.5–0.7 | 0.06; 0.6 |
+| Margin spread $\sigma$ | observed error of the ratings: 11.5 points | 11.5 |
+
+Last season counts for about a third of the same games this season ($d = 0.3$). The per-minute rate
+has a long memory, minutes a short one: roles change fast, and skill slowly.
+
+**Per-component rates** (points, rebounds, turnovers… with their own opponent effects) are left for
+later; v1 uses one rate.
 
 ### 3.3 Joint distribution (designed)
 
@@ -216,7 +249,11 @@ mean–variance problems over the squad vector $w$:
   the normal approximation: winning means $F > b$, so $P = \Phi((\mu_F - b)/\sigma_F)$, and at the
   expected-points squad maximising it is to first order maximising $\mu_F + \lambda\sigma_F^2$ with
   $\lambda = (b - \mu_F)/(2\sigma_F^2)$. Taking $b = \mu_F + z\,\sigma_F$ gives $\lambda = z/(2\sigma_F)$;
-  $z = 3.5$ is hand-set until the matchday leaderboard is read ($\lambda \approx 0.05$ at matchday 17).
+  $z = 3.5$. Calibrated on the 2026-27 round rankings (rounds 4–16, walk-forward): the winner lands
+  1.9 standard deviations above the baseline's expected score, but 3.7 above what its squad really
+  scores, because the baseline overstates its squad (Section 5). Against an honest projection $z$ is
+  about 3.5–3.7, so it stays. It is recalibrated when the model replaces the baseline
+  ($\lambda \approx 0.05$ at matchday 17).
 - With independent players and $\operatorname{Cov}(f_i, G) \approx o_i\sigma_i^2$ ($o_i$ the share of
   teams owning $i$), each player is worth $s\mu_i + \lambda\sigma_i^2(s^2 - 2so_i)$ in a slot of weight
   $s$, which the squad program of 4.1 takes directly (the Heat Check team).
@@ -261,10 +298,36 @@ checks the warehouse or archive that results (for example: a 401 in the middle o
 writes nothing; a re-run fetches only what is new; the fetcher never calls a write method). New logic
 is mutation-checked: each deliberate bug in the fetcher (7) and the fantasy SQL (9) makes a test fail.
 
-**Planned.** Every model is backtested walk-forward on past seasons, training only on data before the
-scored matchday, against the last-5 baseline and community projections: RMSE, MAE, CRPS, 80% interval
-coverage and rank correlation within position. The optimiser is judged by the points it would have
-scored, and the per-round objectives by simulated against realised win rates.
+**Expected points (Section 3.2).** Walk-forward: for each round, parameters as of the round's first
+tip-off, scored on every player who played.
+
+| | RMSE | MAE | Spearman | bias | 80% interval |
+|---|---|---|---|---|---|
+| Tuning, 2023-24 to 2025-26: baseline | 8.38 | 6.32 | 0.45 | −1.5 | |
+| Tuning, 2023-24 to 2025-26: model | **7.51** | **5.91** | **0.50** | +0.1 | 81% |
+| Held out, 2026-27 rounds 6–16: baseline | 8.23 | 6.33 | 0.36 | −0.9 | |
+| Held out, 2026-27 rounds 6–16: model | **7.65** | **6.08** | **0.40** | +0.2 | 81% |
+
+The held-out set was used once, after the parameters were frozen. The ship rule was set before: better
+on error and on the points the optimiser's squad really scores.
+
+**Squads.** For each 2026-27 matchday from 4 to 16, a fresh expected-points squad (104 credits) from each
+projection, and what it really scored:
+
+| | expected | real |
+|---|---|---|
+| Baseline | 189.4 | 135.6 |
+| Model | 143.8 | **138.1** |
+
+The model's squads score 2.5 points more per matchday. The difference is noisy (standard deviation 30;
+better in 6 of 13 matchdays), so the decisions are at least as good. The clearer gain is that the model
+is **honest about its own squad**: the baseline overstates the squad it picks by 54 points a matchday,
+because the optimiser picks hot five-game streaks and they regress. The model, with shrinkage and
+long-memory rates, is off by 6. That matters for every decision that compares a plan with a threshold:
+transfer gains, Heat Check's distance to the round winner (Section 4.3), and the between-turns odds.
+
+**Planned.** CRPS and calibration by position; community projections as a second benchmark; the
+per-round objectives judged by simulated against realised win rates.
 
 ## 6. Agents and guardrails
 
@@ -343,7 +406,7 @@ every notice in order, next to the run that produced it.
 
 | Limitation | Proposed step |
 |---|---|
-| **No projection model yet.** The teams use a last-5 average. | Phase 3: minutes × rate model, backtested walk-forward on E2007–E2025. |
+| **The scheduled runs still use the baseline.** The model needs the EuroLeague box scores, which only the local warehouse has. | Make recent box scores available to the scheduled runs, then switch `EL_PROJECTION=model`. |
 | **Price formula 95%.** Misses are all 0.1 low. | Test rounding on unrounded prices and on the price before the previous change. |
 | **Ownership history is short.** The game serves only today's value. | Keep the twice-daily snapshots; model ownership from price, form and past ownership. |
 | **Independence.** The baseline treats players as independent. | Game-level simulation (Section 3.3). |

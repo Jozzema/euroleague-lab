@@ -50,6 +50,7 @@ VAR_PRIOR = 5  # pseudo-matchdays of his position's variance mixed in (shrinkage
 Z_WIN = 3.5
 VALUE_HORIZON = 10  # value: matchdays a credit gained now keeps buying points. Hand-set
 OBJECTIVES = ("xp", "heat", "value")
+PROJECTIONS = ("baseline", "model")
 # Diversification (decided 2026-12-13): our teams share at most this many players with each other.
 MAX_SHARED = 4
 # league_statuses in /games/7/config (observed 2026-12-13)
@@ -169,6 +170,29 @@ def pool_from(players: list[dict], stats: dict[int, dict]) -> list[Player]:
     return pool
 
 
+def projection_from_env() -> str:
+    v = os.environ.get("EL_PROJECTION", "baseline").strip().lower()
+    if v not in PROJECTIONS:
+        raise Refused(f"EL_PROJECTION={v!r}: one of {PROJECTIONS}")
+    return v
+
+
+def projected_pool(con, players: list[dict], now: datetime) -> tuple[list[Player], str]:
+    """The pool under the projection EL_PROJECTION names, and that name for the journal. The model needs
+    the EuroLeague box scores in the warehouse; without them it falls back to the baseline and says so."""
+    if projection_from_env() == "model":
+        from euroleague_lab import projection
+
+        try:
+            h = projection.load(con)
+        except duckdb.Error:
+            h = None
+        if h is not None and len(h.t):
+            return projection.live_pool(con, h, players, now), f"model {projection.VERSION}"
+        return pool_from(players, player_stats(con)), "baseline (model asked for, no box scores)"
+    return pool_from(players, player_stats(con)), "baseline"
+
+
 def squad_var(s: Squad) -> float:
     """Variance of the matchday score with independent players: slot weight squared times variance."""
     w = {p.id: 1.0 for p in (*s.starters, s.sixth, s.coach)} | {p.id: 0.25 for p in s.bench}
@@ -265,7 +289,7 @@ def plan(
         trades_left = int(team["max_num_trades_per_matchday"]) - int(team.get("trades") or 0)
         budget = float(team["credits"])
     players = _get(fetcher, players_url(md["id"]))
-    pool = pool_from(players, player_stats(con))
+    pool, entry["projection"] = projected_pool(con, players, now)
     by_id = {p.id: p for p in pool}
     value, params = objective(objective_name, pool, budget)
     entry |= {
@@ -342,7 +366,7 @@ def _between_turns(fetcher, con, team_id, config, entry, objective_name, scores)
     roster = _get(fetcher, roster_url(team_id, md["id"])).get("players") or []
     players = _get(fetcher, players_url(md["id"]))
     turn_of = {p["id"]: (p.get("round") or {}).get("number") for p in players}
-    pool = pool_from(players, player_stats(con))
+    pool, entry["projection"] = projected_pool(con, players, datetime.fromisoformat(entry["at"]))
     by_id = {p.id: p for p in pool}
     value, params = objective(objective_name, pool, float(team["credits"]))
     entry |= {"params": params, "budget": float(team["credits"]), "trades_left": 0}

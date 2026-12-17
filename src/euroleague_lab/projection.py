@@ -23,9 +23,17 @@ import duckdb
 import numpy as np
 from scipy.stats import norm, spearmanr
 
+VERSION = "v1"  # recorded in each journal entry that uses the model
 WIN_BONUS = 0.1  # share of |PIR| added when the team wins (game-rules.md)
-COACH_BUCKETS = ((-math.inf, -20.5, -20), (-20.5, -10.5, -10), (-10.5, 0, -5), (0, 10.5, 10), (10.5, 20.5, 20),
-                 (20.5, math.inf, 25))  # margin interval, coach points (game-rules.md)
+# margin interval and coach points (game-rules.md)
+COACH_BUCKETS = (
+    (-math.inf, -20.5, -20),
+    (-20.5, -10.5, -10),
+    (-10.5, 0, -5),
+    (0, 10.5, 10),
+    (10.5, 20.5, 20),
+    (20.5, math.inf, 25),
+)
 HISTORY_SEASONS = 4  # seasons of history kept for an estimate; older games weigh almost nothing
 
 
@@ -92,7 +100,8 @@ def load(con) -> History:
         """
         select epoch(g.utc_date), cast(substr(pg.season, 2) as int), pg.team_code, pg.player_id,
                case when g.neutral_venue then 0 when pg.is_home then 1 else -1 end,
-               coalesce(pg.seconds, 0), coalesce(pg.pir, 0), g.winner_code = pg.team_code, pg.season, pg.game_code,
+               coalesce(pg.seconds, 0), coalesce(pg.pir, 0), g.winner_code = pg.team_code,
+               pg.season, pg.game_code,
                case when pg.team_code = g.home_code then g.away_code else g.home_code end, g.round, g.phase
         from player_game pg join game g using (season, game_code)
         where g.played
@@ -202,6 +211,7 @@ class Estimates:
     games: np.ndarray
     opponent: np.ndarray
     home: dict[int, float]
+    plays: np.ndarray | None = None  # share of games he plays when in the box score (not a DNP)
 
 
 def estimate(h: History, c: Cut, p: Params) -> Estimates:
@@ -210,7 +220,10 @@ def estimate(h: History, c: Cut, p: Params) -> Estimates:
     pl, played = h.player[i], h.played[i]
     mins, pir = h.minutes[i], h.pir[i]
 
-    w_m = decay(c.age, c.seasons_back, p.half_life_minutes, p.season_discount) * played
+    w_all = decay(c.age, c.seasons_back, p.half_life_minutes, p.season_discount)
+    w_m = w_all * played
+    league_plays = played.mean() if len(played) else 0.85
+    plays = (np.bincount(pl, w_m, n) + league_plays) / (np.bincount(pl, w_all, n) + 1.0)
     w_r = decay(c.age, c.seasons_back, p.half_life_rate, p.season_discount) * played
 
     sw_m = np.bincount(pl, w_m, n)
@@ -242,7 +255,7 @@ def estimate(h: History, c: Cut, p: Params) -> Estimates:
     allowed = (np.bincount(h.tg_team[k], w_o * h.tg_allowed[k], nt) + p.shrink_opponent * league_allowed) / (
         np.bincount(h.tg_team[k], w_o, nt) + p.shrink_opponent
     )
-    return Estimates(minutes, rate, var, sw_r, allowed / league_allowed, home)
+    return Estimates(minutes, rate, var, sw_r, allowed / league_allowed, home, plays)
 
 
 # ---------------------------------------------------------------- team ratings
@@ -291,11 +304,13 @@ class Ratings:
         mu, sd = self.expected_margin(team, opp, home), self.p.margin_sd
         probs = [norm.cdf((hi - mu) / sd) - norm.cdf((lo - mu) / sd) for lo, hi, _ in COACH_BUCKETS]
         pts = [b[2] for b in COACH_BUCKETS]
-        mean = sum(q * x for q, x in zip(probs, pts))
-        return mean, sum(q * (x - mean) ** 2 for q, x in zip(probs, pts))
+        mean = sum(q * x for q, x in zip(probs, pts, strict=True))
+        return mean, sum(q * (x - mean) ** 2 for q, x in zip(probs, pts, strict=True))
 
 
-def player_game(e: Estimates, ratings: Ratings, player: int, team: int, opp: int, home: int) -> tuple[float, float]:
+def one_game(
+    e: Estimates, ratings: Ratings, player: int, team: int, opp: int, home: int
+) -> tuple[float, float]:
     """Expected fantasy points and variance for one game, given that he plays."""
     pir = e.minutes[player] * e.rate[player] * e.opponent[opp] * e.home[home]
     bonus = 1 + WIN_BONUS * ratings.p_win(team, opp, home)
@@ -321,7 +336,9 @@ class Round:
 def rounds(h: History, seasons: list[int], p: Params) -> list[Round]:
     """Regular-season rounds of the given seasons, each with its history cut and its targets."""
     out, ratings = [], Ratings(h, p)
-    keys = sorted({(s, r) for s, r, reg in zip(h.season, h.round, h.regular) if reg and s in seasons})
+    keys = sorted(
+        {(s, r) for s, r, reg in zip(h.season, h.round, h.regular, strict=True) if reg and s in seasons}
+    )
     for s, r in keys:
         rows = np.flatnonzero((h.season == s) & (h.round == r) & h.regular)
         t = h.t[rows].min()
@@ -352,8 +369,10 @@ def baseline(h: History, rd: Round, window: int = 5) -> np.ndarray:
 
 def score(h: History, rds: list[Round], preds: list[np.ndarray], var: list[np.ndarray] | None = None) -> dict:
     actual = [fantasy_points(h.pir[rd.target], h.won[rd.target]) for rd in rds]
-    err = np.concatenate([a - x for a, x in zip(actual, preds)])
-    rho = [spearmanr(a, x).statistic for a, x in zip(actual, preds) if len(a) > 2 and np.std(x) > 0]
+    err = np.concatenate([a - x for a, x in zip(actual, preds, strict=True)])
+    rho = [
+        spearmanr(a, x).statistic for a, x in zip(actual, preds, strict=True) if len(a) > 2 and np.std(x) > 0
+    ]
     out = {
         "rmse": float(np.sqrt(np.mean(err**2))),
         "mae": float(np.mean(np.abs(err))),
@@ -368,7 +387,7 @@ def score(h: History, rds: list[Round], preds: list[np.ndarray], var: list[np.nd
 
 
 def evaluate(h: History, rds: list[Round], p: Params) -> dict:
-    xs, vs = zip(*(predict(h, rd, p) for rd in rds))
+    xs, vs = zip(*(predict(h, rd, p) for rd in rds), strict=True)
     return score(h, rds, list(xs), list(vs))
 
 
@@ -387,8 +406,8 @@ def grid(h: History, rds: list[Round], base: Params, space: dict = GRID) -> list
     keys = list(space)
     out = []
     for values in product(*(space[k] for k in keys)):
-        p = replace(base, **dict(zip(keys, values)))
-        out.append((dict(zip(keys, values)), evaluate(h, rds, p)))
+        p = replace(base, **dict(zip(keys, values, strict=True)))
+        out.append((dict(zip(keys, values, strict=True)), evaluate(h, rds, p)))
     return out
 
 
@@ -409,23 +428,36 @@ def appearance(con, before: int, half_life: float) -> dict[int, float]:
     P(playing) isn't available (past matchdays)."""
     prior, k = APPEARANCE_PRIOR
     rows = con.execute(
-        "select player_id, sum(power(0.5, (? - 1 - matchday) / ?) * (fantasy_pts <> 0)),"
+        "select player_id, sum(power(0.5, (? - 1 - matchday) / ?) * (fantasy_pts <> 0)::int),"
         " sum(power(0.5, (? - 1 - matchday) / ?)) from fantasy_points where matchday < ? group by 1",
         [before, half_life, before, half_life, before],
     ).fetchall()
     return {pid: (played + k * prior) / (total + k) for pid, played, total in rows}
 
 
-def fantasy_pool(con, h: History, players: list[dict], t: float, season: int, p: Params,
-                 p_play: dict[int, float]) -> list:
-    """The game's players for one matchday, projected by the model as of time t."""
+def fantasy_pool(
+    con,
+    h: History,
+    players: list[dict],
+    t: float,
+    season: int,
+    p: Params,
+    p_play: dict[int, float],
+    roster_plays: bool = False,
+) -> list:
+    """The game's players for one matchday, projected by the model as of time t, with the expected price
+    change the agent's Buy Low team uses."""
+    from euroleague_lab.agent import expected_rise
     from euroleague_lab.squad import Player
 
     e = estimate(h, cut(h, t, season), p)
     ratings = Ratings(h, p).until(t)
     team_of = dict(con.execute("select fantasy_team, club_code from fantasy_team_map").fetchall())
-    el = dict(con.execute("select distinct player_id, el_player_id from fantasy_player_game"
-                          " where el_player_id is not null").fetchall())
+    el = dict(
+        con.execute(
+            "select distinct player_id, el_player_id from fantasy_player_game where el_player_id is not null"
+        ).fetchall()
+    )
     pidx = {code: i for i, code in enumerate(h.players)}
     tidx = {code: i for i, code in enumerate(h.teams)}
     pool = []
@@ -434,23 +466,57 @@ def fantasy_pool(con, h: History, players: list[dict], t: float, season: int, p:
         team = tidx.get(team_of.get(pl["team"]["abbreviation"]))
         opp = tidx.get(team_of.get((pl.get("opponent") or {}).get("abbreviation")))
         home = 1 if pl["team"].get("position") == "home" else -1
+        q = p_play.get(pl["id"], APPEARANCE_PRIOR[0])
         if team is None or opp is None:
-            xp, var = 0.0, 0.0
+            mu = xp = var = 0.0
         elif pos == "HC":
             xp, var = ratings.coach(team, opp, home)
+            mu = xp
         elif el.get(pl["id"]) in pidx:
-            mu, var = player_game(e, ratings, pidx[el[pl["id"]]], team, opp, home)
-            q = p_play.get(pl["id"], APPEARANCE_PRIOR[0])
+            mu, var = one_game(e, ratings, pidx[el[pl["id"]]], team, opp, home)
+            if roster_plays:  # the game's availability knows nothing of the coach's choices (DNPs)
+                q *= e.plays[pidx[el[pl["id"]]]]
             xp, var = q * mu, q * var + q * (1 - q) * mu**2
         else:
-            xp, var = 0.0, 0.0  # never seen in a EuroLeague box score: not projected
-        pool.append(Player(id=pl["id"], name=f"{pl['first_name']} {pl['last_name']}", pos=pos,
-                           club=pl["team"]["abbreviation"], price=float(pl["quotation"]), xp=round(xp, 2),
-                           var=round(var, 2), own=float(pl.get("popularity") or 0.0)))
+            mu = xp = var = 0.0  # never seen in a EuroLeague box score: not projected
+        price = float(pl["quotation"])
+        pool.append(
+            Player(
+                id=pl["id"],
+                name=f"{pl['first_name']} {pl['last_name']}",
+                pos=pos,
+                club=pl["team"]["abbreviation"],
+                price=price,
+                xp=round(xp, 2),
+                var=round(var, 2),
+                own=float(pl.get("popularity") or 0.0),
+                rise=round(expected_rise(pos, price, mu, q), 3),
+            )
+        )
     return pool
 
 
-def squad_backtest(con, h: History, p: Params, season: int, matchdays: range, budget: float = 104.0) -> list[dict]:
+def live_pool(con, h: History, players: list[dict], now) -> list:
+    """Today's pool: the model as of now. P(plays) is the game's own availability (0 if injured) times
+    how often he plays when he is in the box score, so a healthy player out of the rotation stays low."""
+    from euroleague_lab.agent import p_playing
+    from euroleague_lab.fantasy import SEASON
+
+    return fantasy_pool(
+        con,
+        h,
+        players,
+        now.timestamp(),
+        int(SEASON[1:]),
+        Params(),
+        {pl["id"]: p_playing(pl) for pl in players},
+        roster_plays=True,
+    )
+
+
+def squad_backtest(
+    con, h: History, p: Params, season: int, matchdays: range, budget: float = 104.0
+) -> list[dict]:
     """Measure 3: for each matchday, a fresh expected-points squad from each projection (the live baseline
     and the model), and what it really scored. P(playing) isn't served for past matchdays: the baseline gets
     1 for everyone (its form already counts missed games as 0), the model its appearance rate."""
@@ -467,17 +533,69 @@ def squad_backtest(con, h: History, p: Params, season: int, matchdays: range, bu
         return sum(w[x.id] * pts.get(x.id, 0.0) for x in s.players)
 
     mem = duckdb.connect()
-    mem.execute("attach ? as wh (read_only)", [con.execute("select path from duckdb_databases() where database_name = current_database()").fetchone()[0]])
+    path = con.execute(
+        "select path from duckdb_databases() where database_name = current_database()"
+    ).fetchone()[0]
+    mem.execute(f"attach '{path}' as wh (read_only)")
     out = []
     for md in matchdays:
-        mem.execute("create or replace table fantasy_points as select * from wh.fantasy_points where matchday < ?", [md])
-        players = json.load(gzip.open(data_dir() / "raw" / "fantasy_players" / f"E{season}" / f"{1527 + md}.json.gz"))["data"]
+        mem.execute(
+            "create or replace table fantasy_points as select * from wh.fantasy_points where matchday < ?",
+            [md],
+        )
+        md_id = con.execute(
+            "select max(matchday_id) from fantasy_points where season = ? and matchday = ?",
+            [f"E{season}", md],
+        ).fetchone()[0]
+        players = json.load(
+            gzip.open(data_dir() / "raw" / "fantasy_players" / f"E{season}" / f"{md_id}.json.gz")
+        )
+        players = players["data"]
         for x in players:
             x["is_injured"], x["probability_of_playing"] = False, 1
-        pts = dict(con.execute("select player_id, fantasy_pts from fantasy_points where matchday = ?", [md]).fetchall())
+        q = "select player_id, fantasy_pts from fantasy_points where matchday = ?"
+        pts = dict(con.execute(q, [md]).fetchall())
         t = h.t[(h.season == season) & (h.round == md) & h.regular].min()
         base = solve(pool_from(players, player_stats(mem)), budget)
-        model = solve(fantasy_pool(con, h, players, t, season, p, appearance(mem, md, p.half_life_minutes)), budget)
-        out.append({"matchday": md, "baseline_xp": base.xp, "baseline_real": real(base, pts),
-                    "model_xp": model.xp, "model_real": real(model, pts)})
+        p_play = appearance(mem, md, p.half_life_minutes)
+        model = solve(fantasy_pool(con, h, players, t, season, p, p_play), budget)
+        out.append(
+            {
+                "matchday": md,
+                "baseline_xp": base.xp,
+                "baseline_real": real(base, pts),
+                "model_xp": model.xp,
+                "model_real": real(model, pts),
+            }
+        )
     return out
+
+
+def main(argv=None) -> int:
+    from euroleague_lab.config import data_dir
+
+    ap = argparse.ArgumentParser(prog="python -m euroleague_lab.projection")
+    ap.add_argument("what", choices=("backtest", "sensitivity", "squads"))
+    ap.add_argument("--seasons", default="2023,2024,2025", help="for backtest and sensitivity")
+    a = ap.parse_args(argv)
+    con = duckdb.connect(str(data_dir() / "warehouse.duckdb"), read_only=True)
+    h, p = load(con), Params()
+    if a.what == "squads":
+        rows = squad_backtest(con, h, p, 2026, range(4, 17))
+        for r in rows:
+            print({k: round(v, 1) for k, v in r.items()})
+        for k in ("baseline_xp", "baseline_real", "model_xp", "model_real"):
+            print(k, round(float(np.mean([r[k] for r in rows])), 1))
+        return 0
+    rds = rounds(h, [int(s) for s in a.seasons.split(",")], p)
+    if a.what == "backtest":
+        print("baseline", score(h, rds, [baseline(h, rd) for rd in rds]))
+        print("model   ", evaluate(h, rds, p))
+        return 0
+    for params, m in sorted(grid(h, rds, p), key=lambda x: x[1]["rmse"])[:20]:
+        print(params, {k: round(v, 4) for k, v in m.items()})
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
