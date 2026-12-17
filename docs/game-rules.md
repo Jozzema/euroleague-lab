@@ -18,7 +18,7 @@ the date noted. The scoring and price rules are rebuilt from data in
 | Budget | 100 credits per team at season start; a team created at matchday 17 got **104.8** (observed 2026-12-12; see Credits under Transfers) | confirmed / observed |
 | Squad | 10 players + 1 head coach | confirmed |
 | Positions | 4 guards, 4 forwards, 2 centres | confirmed (builder slots, 2026-12-12) |
-| Starting-five formations (G-F-C) | 2-2-1, 1-2-2, 2-1-2, 1-3-1, 3-1-1 | 3-1-1 confirmed (used in the app, 2026-12-17); the others likely (FantaSheet) |
+| Starting-five formations (G-F-C) | 2-2-1, 1-2-2, 2-1-2, 1-3-1, 3-1-1 | confirmed (the app offers all five, 2026-12-17) |
 | Club limit | at most 6 players from one club | likely (FantaSheet, PIRScout) |
 | Teams per account | up to 3 | confirmed (official, Fantaking); a team created mid-matchday has unlimited transfers in that matchday (observed 2026-12-13) |
 | Ownership | not exclusive: any number of managers can own the same player | confirmed |
@@ -82,9 +82,9 @@ only**, so a win-probability / spread model gives them directly.
 
 | Rule | Value | Confidence |
 |---|---|---|
-| Transfers per round | up to 4, coach counts as one | likely (Fantaking, PIRScout; older guide said 3 + coach); 2026-12-17: 3 players + the coach accepted in one window |
+| Transfers per round | up to 4, coach counts as one | confirmed 2026-12-17: 3 players + the coach accepted in one window, a fifth refused outside an unlimited window |
 | Window | between the end of a round and the first game of the next | confirmed |
-| Changing your mind | saved transfers can be changed or undone again until the window locks | confirmed 2026-12-17; whether undoing one gives the transfer back is to verify |
+| Changing your mind | saved transfers can be changed or undone again until the window locks | confirmed 2026-12-17; whether a reversed transfer still counts is to verify (open question 9) |
 | Unlimited windows | set windows during the regular season; all of Play-in, Playoffs, Final Four | confirmed |
 | Unlimited window dates | Fantaking (undated): after R6, R13, **R18 (Dec 19–22)**, R23, R28, R34 | likely 2026-27: R18 ends Dec 20 in the 2026-27 calendar |
 | Chips, boosters, wildcards | none found | likely none |
@@ -168,8 +168,8 @@ only what our snapshots record.
 7. Public leagues with prizes, and their entry rules.
 8. The game's terms: automated access, and whether running 3 teams with different strategies is fine
    (it is allowed by the rules: "up to 3 teams").
-9. Transfers: does undoing one give it back (only the final squad's difference counts)? Is a fifth
-   refused? Are the other formations offered?
+9. Transfers: does the limit count every move, or only how the final squad differs from the one the
+   window started with? (Sell A for B, save, then sell B for A: 2 used, or 0?)
 
 ## Sources
 
