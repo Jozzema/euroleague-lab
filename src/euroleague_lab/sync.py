@@ -4,8 +4,13 @@
     python -m euroleague_lab.sync push     # fantasy files and journal entries we have and the cloud doesn't
 
 Archive files are written once and never change (archive.py), so a sync only ever adds: a file present
-on both sides is never sent again, and nothing is ever overwritten or deleted. Only the fantasy-game
-files and the agent's journal travel; the EuroLeague archive stays local.
+on both sides is never sent again, and nothing is ever overwritten or deleted. What travels: the
+fantasy-game files, the agent's journal and notices, and the part of the EuroLeague archive the
+projection model reads (game lists and box scores of the recent seasons, euroleague_seasons()). The
+rest of the EuroLeague archive (older seasons, play-by-play, shots) stays local.
+
+The one file that does change is the current season's game list (backfill --refresh-games rewrites
+it); the bucket keeps its first copy, so a runner refreshes the list itself before reading it.
 
 Bucket layout mirrors the data directory (raw/fantasy_players/E2026/1544_....json.gz,
 journal/agent/....json). Needs SUPABASE_URL and SUPABASE_SERVICE_KEY (env or .env); the key is only
@@ -21,6 +26,8 @@ import requests
 from dotenv import load_dotenv
 
 from euroleague_lab.config import REPO, data_dir
+from euroleague_lab.fantasy import SEASON
+from euroleague_lab.projection import HISTORY_SEASONS
 
 BUCKET = "archive"
 FANTASY_KINDS = ("fantasy_config", "fantasy_players", "fantasy_schedule", "fantasy_injuries", "fantasy_trend")
@@ -77,25 +84,51 @@ class Storage:
         return r.content
 
 
-def _prefixes() -> list[str]:
-    return [f"raw/{k}" for k in FANTASY_KINDS] + [JOURNAL, NOTICES]
+def euroleague_seasons() -> list[str]:
+    """The seasons whose box scores travel: the HISTORY_SEASONS the model reads, plus one before them so
+    the team ratings (which carry over each summer) start from nearly where the full history puts them."""
+    year = int(SEASON[1:])
+    return [f"E{y}" for y in range(year - HISTORY_SEASONS, year + 1)]
+
+
+def _prefixes(euroleague: bool = True) -> list[str]:
+    seasons = euroleague_seasons() if euroleague else []
+    return (
+        [f"raw/{k}" for k in FANTASY_KINDS]
+        + [f"raw/games/{s}.json.gz" for s in seasons]
+        + [f"raw/boxscore/{s}" for s in seasons]
+        + [JOURNAL, NOTICES]
+    )
 
 
 def local_files(root: Path) -> set[str]:
     out = set()
     for prefix in _prefixes():
         d = root / prefix
-        if d.exists():
+        if d.is_file():
+            out.add(prefix)
+        elif d.exists():
             out |= {
                 p.relative_to(root).as_posix() for p in d.rglob("*") if p.is_file() and p.suffix != ".tmp"
             }
     return out
 
 
+def remote_files(store, euroleague: bool = True) -> set[str]:
+    """What the bucket holds under our prefixes. Game lists are single files: their folder is listed
+    once and only the wanted seasons kept."""
+    prefixes = _prefixes(euroleague)
+    files = {p for p in prefixes if p.endswith(".json.gz")}
+    out = set().union(*(store.list(p) for p in prefixes if p not in files))
+    for folder in {f.rsplit("/", 1)[0] for f in files}:
+        out |= store.list(folder) & files
+    return out
+
+
 def push(root: Path, store, run_tag: str | None = None) -> list[str]:
     """Send what the bucket lacks. With run_tag (a cloud run), also keep that run's call log as
     logs/fetch/<run_tag>.jsonl: the runner's log is new each run, so it is stored whole, once."""
-    remote = set().union(*(store.list(p) for p in _prefixes()))
+    remote = remote_files(store)
     sent = sorted(local_files(root) - remote)
     for path in sent:
         store.upload(path, (root / path).read_bytes())
@@ -106,10 +139,11 @@ def push(root: Path, store, run_tag: str | None = None) -> list[str]:
     return sent
 
 
-def pull(root: Path, store, trend_from: str | None = None) -> list[str]:
+def pull(root: Path, store, trend_from: str | None = None, euroleague: bool = False) -> list[str]:
     """Fetch what we lack. With trend_from (e.g. "_md16"), only trend files of that matchday: each one
-    holds the player's whole series, so a runner needs just the latest."""
-    remote = set().union(*(store.list(p) for p in _prefixes()))
+    holds the player's whole series, so a runner needs just the latest. The recent box scores and game
+    lists (about 1,500 files) only with euroleague, for runs that use the projection model."""
+    remote = remote_files(store, euroleague)
     wanted = sorted(remote - local_files(root))
     if trend_from:
         wanted = [p for p in wanted if not p.startswith("raw/fantasy_trend/") or trend_from in p]
@@ -132,6 +166,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("command", choices=("pull", "push"))
     ap.add_argument("--latest-trends", action="store_true", help="pull only the newest trend files")
+    ap.add_argument("--euroleague", action="store_true", help="pull the recent box scores and game lists too")
     args = ap.parse_args(argv)
     load_dotenv(REPO / ".env")
     url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
@@ -142,7 +177,8 @@ def main(argv=None) -> int:
     if args.command == "push":
         done = push(root, store, os.environ.get("RUN_TAG"))
     else:
-        done = pull(root, store, latest_trend_tag(store) if args.latest_trends else None)
+        trend = latest_trend_tag(store) if args.latest_trends else None
+        done = pull(root, store, trend, euroleague=args.euroleague)
     print(f"{args.command}: {len(done)} files")
     return 0
 

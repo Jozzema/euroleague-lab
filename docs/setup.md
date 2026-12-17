@@ -73,7 +73,7 @@ To set them up on your fork:
 |---|---|
 | `EL_LIVE` | `on`: the master switch; unset or anything else, nothing runs |
 | `EL_AGENT_MODE` | `dry-run` (`off` skips planning) |
-| `EL_PROJECTION` | `baseline` (default) or `model` (technical note 3.2; needs the EuroLeague box scores in the warehouse, falls back to the baseline without them) |
+| `EL_PROJECTION` | `baseline` (default) or `model` (technical note 3.2; needs the EuroLeague box scores in the warehouse, falls back to the baseline without them). In the scheduled runs it is a repository variable; `model` also makes planning runs pull the recent box scores and fetch new ones |
 
 Then start a first run by hand: `gh workflow run fantasy.yml -f job=daily`. With an empty bucket it
 fetches the season's history itself and uploads it. Check that the `turn_lock` table now lists the

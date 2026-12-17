@@ -106,7 +106,11 @@ history is only what we record. The runs are GitHub Actions workflows on fresh m
   tip-off minus one minute) for it. GitHub's own cron, which can start hours late, is only a fallback.
 - **State in Storage.** A run pulls the fantasy files it needs (the latest points trend per player is
   enough) from Supabase Storage, fetches, builds the fantasy tables, plans, and pushes back what is
-  new. Files are immutable, so syncing only ever adds; the full archive and warehouse stay local.
+  new. With the projection model on (`EL_PROJECTION=model`) a planning run also pulls the box scores
+  and game lists of the five most recent seasons (about 1,500 files, 6 MB: the four the model reads and
+  one more, so the team ratings start where the full history puts them, within 0.1 points), and
+  fetches the box scores of games played since. Files are immutable, so syncing only ever adds; the
+  rest of the archive (older seasons, play-by-play, shots) and the warehouse stay local.
 
 **Joining the two sources.** The game uses its own club codes (mapped in `fantasy_team_map`) and
 player ids. A fantasy player is matched to a box-score row by normalised surname (accents, hyphens,
@@ -406,7 +410,6 @@ every notice in order, next to the run that produced it.
 
 | Limitation | Proposed step |
 |---|---|
-| **The scheduled runs still use the baseline.** The model needs the EuroLeague box scores, which only the local warehouse has. | Make recent box scores available to the scheduled runs, then switch `EL_PROJECTION=model`. |
 | **Price formula 95%.** Misses are all 0.1 low. | Test rounding on unrounded prices and on the price before the previous change. |
 | **Ownership history is short.** The game serves only today's value. | Keep the twice-daily snapshots; model ownership from price, form and past ownership. |
 | **Independence.** The baseline treats players as independent. | Game-level simulation (Section 3.3). |
