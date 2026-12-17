@@ -114,3 +114,22 @@ def test_recent_box_scores_and_game_lists_travel_the_rest_stays_local(tmp_path, 
     assert not any("games" in p or "boxscore" in p for p in sync.pull(tmp_path / "snapshot", store))
     got = sync.pull(tmp_path / "runner", store, euroleague=True)
     assert "raw/games/E2025.json.gz" in got and "raw/games/E2021.json.gz" not in got
+
+
+def test_a_failed_download_fails_the_pull_and_leaves_no_file(tmp_path):
+    class Broken(FakeStore):
+        def download(self, path):
+            if path.endswith("bad.json.gz"):
+                raise OSError("connection reset")
+            return super().download(path)
+
+    store = Broken(
+        {"raw/fantasy_injuries/E2026/bad.json.gz": b"x", "raw/fantasy_injuries/E2026/ok.json.gz": b"y"}
+    )
+    try:
+        sync.pull(tmp_path, store)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("pull swallowed a failed download")
+    assert not (tmp_path / "raw/fantasy_injuries/E2026/bad.json.gz").exists()

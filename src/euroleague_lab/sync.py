@@ -20,6 +20,7 @@ ever sent as a header.
 import argparse
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -32,6 +33,9 @@ from euroleague_lab.projection import HISTORY_SEASONS
 BUCKET = "archive"
 FANTASY_KINDS = ("fantasy_config", "fantasy_players", "fantasy_schedule", "fantasy_injuries", "fantasy_trend")
 JOURNAL = "journal/agent"
+# Parallel downloads in a pull: a planning run fetches ~2,000 small files, which one at a time took 14
+# minutes. Our own bucket, so a few at once is fine.
+PULL_WORKERS = 8
 NOTICES = "journal/notice"
 
 
@@ -147,12 +151,16 @@ def pull(root: Path, store, trend_from: str | None = None, euroleague: bool = Fa
     wanted = sorted(remote - local_files(root))
     if trend_from:
         wanted = [p for p in wanted if not p.startswith("raw/fantasy_trend/") or trend_from in p]
-    for path in wanted:
+
+    def fetch(path: str):
         target = root / path
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(target.suffix + ".tmp")
         tmp.write_bytes(store.download(path))
         tmp.replace(target)
+
+    with ThreadPoolExecutor(PULL_WORKERS) as pool:
+        list(pool.map(fetch, wanted))  # list(): a failed download raises here
     return wanted
 
 
