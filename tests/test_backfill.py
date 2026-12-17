@@ -159,3 +159,15 @@ def test_scattered_errors_do_not_stop_the_run(tmp_path):
     api = FakeAPI({games_url(S): game_list(games), **routes})
     res, _ = run(tmp_path, api, kinds=("boxscore",))
     assert res.errors > MAX_CONSECUTIVE_ERRORS and res.stopped is None and res.pending == 0
+
+
+def test_cli_kind_fetches_only_that_payload(tmp_path, monkeypatch):
+    from euroleague_lab import backfill
+
+    api = FakeAPI({games_url(S): game_list([1, 2])})
+    monkeypatch.setattr(backfill, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        backfill, "Fetcher", lambda max_calls: Fetcher(session=api, max_calls=max_calls, sleep=lambda s: None)
+    )
+    assert backfill.main(["--season", S, "--kind", "boxscore"]) == 0
+    assert api.calls == [games_url(S), GAME_KINDS["boxscore"](S, 1), GAME_KINDS["boxscore"](S, 2)]

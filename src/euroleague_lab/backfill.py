@@ -2,6 +2,7 @@
 is skipped, so rerunning picks up where the last run stopped.
 
     python -m euroleague_lab.backfill --season E2015 [--season E2016 ...] [--max-calls 1000]
+    python -m euroleague_lab.backfill --season E2026 --refresh-games --kind boxscore   # new games only
 
 Stops at once on HTTP 429 (exit 2), after MAX_CONSECUTIVE_ERRORS failed calls in a row (exit 1), or
 when the call budget is spent (exit 0, with what's still pending).
@@ -103,6 +104,12 @@ def main(argv=None) -> int:
     ap.add_argument("--max-calls", type=int, default=1000)
     ap.add_argument("--refresh-games", action="store_true", help="refetch the game list (current season)")
     ap.add_argument("--retry-empty", action="store_true", help="refetch payloads logged as empty")
+    ap.add_argument(
+        "--kind",
+        action="append",
+        choices=tuple(GAME_KINDS),
+        help="only these per-game payloads (default all)",
+    )
     args = ap.parse_args(argv)
 
     archive = Archive(data_dir())
@@ -110,7 +117,12 @@ def main(argv=None) -> int:
     code = 0
     for season in args.season:
         r = backfill_season(
-            archive, fetcher, season, refresh_games=args.refresh_games, retry_empty=args.retry_empty
+            archive,
+            fetcher,
+            season,
+            kinds=tuple(args.kind or GAME_KINDS),
+            refresh_games=args.refresh_games,
+            retry_empty=args.retry_empty,
         )
         print(
             f"{season}: fetched {r.fetched}, empty {r.empty}, errors {r.errors}, skipped {r.skipped}, "

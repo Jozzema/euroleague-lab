@@ -6,7 +6,8 @@ name: fantasy
 #   prelock:  snapshot, then the agent's plans (shortly before a turn locks)
 # After a plan, a notice goes to a private desk issue when the suggested moves changed (notice.py).
 # Repository variables: EL_LIVE=on is the master switch (unset: nothing runs); EL_AGENT_MODE only
-# allows off / dry-run, so the agent never writes to the game.
+# allows off / dry-run, so the agent never writes to the game; EL_PROJECTION=model has the agent use the
+# projection model (it then also pulls the recent box scores and fetches the new games'), else baseline.
 on:
   workflow_dispatch:
     inputs:
@@ -35,6 +36,7 @@ jobs:
       EL_FANTASY_TOKEN: ${{ secrets.EL_FANTASY_TOKEN }}
       EL_AGENT_TEAMS: ${{ secrets.EL_AGENT_TEAMS }}
       EL_AGENT_MODE: ${{ vars.EL_AGENT_MODE || 'off' }}
+      EL_PROJECTION: ${{ vars.EL_PROJECTION || 'baseline' }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
       PYTHONDONTWRITEBYTECODE: "1"
@@ -43,8 +45,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv venv -p 3.12 .venv && uv pip install -p .venv -e .
-      - name: pull fantasy archive
-        run: .venv/bin/python -m euroleague_lab.sync pull --latest-trends
+      - name: pull archive
+        run: |
+          if [ "$JOB" != snapshot ] && [ "$EL_PROJECTION" = model ]; then el=--euroleague; else el=; fi
+          .venv/bin/python -m euroleague_lab.sync pull --latest-trends $el
+      - name: new EuroLeague box scores
+        # The current season's game list, then one paced call per newly played game (a round is 10).
+        # A failure only leaves the model a few games behind, so the run goes on without them.
+        if: env.JOB != 'snapshot' && env.EL_PROJECTION == 'model'
+        continue-on-error: true
+        run: |
+          season=$(.venv/bin/python -c 'from euroleague_lab.fantasy import SEASON; print(SEASON)')
+          .venv/bin/python -m euroleague_lab.backfill --season "$season" --refresh-games --kind boxscore --max-calls 40
       - name: points history
         if: env.JOB == 'daily'
         run: .venv/bin/python -m euroleague_lab.fantasy history --max-calls 600
