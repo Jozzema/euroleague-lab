@@ -15,7 +15,7 @@ the date noted. The scoring and price rules are rebuilt from data in
 
 | Rule | Value | Confidence |
 |---|---|---|
-| Budget | 100 credits per team at season start; a team created at matchday 17 got **104.8** (observed 2026-12-12; probably tracks price inflation, unverified) | confirmed / observed |
+| Budget | 100 credits per team at season start; a team created at matchday 17 got **104.8** (observed 2026-12-12; see Credits under Transfers) | confirmed / observed |
 | Squad | 10 players + 1 head coach | confirmed |
 | Positions | 4 guards, 4 forwards, 2 centres | confirmed (builder slots, 2026-12-12) |
 | Starting-five formations (G-F-C) | 2-2-1, 1-2-2, 2-1-2, 1-3-1, 3-1-1 | likely (FantaSheet only) |
@@ -87,6 +87,7 @@ only**, so a win-probability / spread model gives them directly.
 | Unlimited windows | set windows during the regular season; all of Play-in, Playoffs, Final Four | confirmed |
 | Unlimited window dates | Fantaking (undated): after R6, R13, **R18 (Dec 19–22)**, R23, R28, R34 | likely 2026-27: R18 ends Dec 20 in the 2026-27 calendar |
 | Chips, boosters, wildcards | none found | likely none |
+| Credits | the team's credits are its unspent credits plus its squad's value at the current prices: players are sold and bought at their current price, and a price rise raises the credits | confirmed 2026-12-17: across the R17→R18 price update, two teams with unchanged squads gained exactly their squads' rise in value (+1.0, +1.1), unspent credits unchanged |
 
 ## Prices
 
