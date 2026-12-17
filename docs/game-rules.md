@@ -84,7 +84,7 @@ only**, so a win-probability / spread model gives them directly.
 |---|---|---|
 | Transfers per round | up to 4, coach counts as one | confirmed 2026-12-17: 3 players + the coach accepted in one window, a fifth refused outside an unlimited window |
 | Window | between the end of a round and the first game of the next | confirmed |
-| Changing your mind | saved transfers can be changed or undone again until the window locks | confirmed 2026-12-17; whether a reversed transfer still counts is to verify (open question 9) |
+| Changing your mind | saved transfers can be changed or undone again until the window locks | confirmed 2026-12-17. Only the difference from the squad the window started with counts: a player sold and bought back in the same window uses no transfer |
 | Unlimited windows | set windows during the regular season; all of Play-in, Playoffs, Final Four | confirmed |
 | Unlimited window dates | Fantaking (undated): after R6, R13, **R18 (Dec 19–22)**, R23, R28, R34 | likely 2026-27: R18 ends Dec 20 in the 2026-27 calendar |
 | Chips, boosters, wildcards | none found | likely none |
@@ -168,8 +168,8 @@ only what our snapshots record.
 7. Public leagues with prizes, and their entry rules.
 8. The game's terms: automated access, and whether running 3 teams with different strategies is fine
    (it is allowed by the rules: "up to 3 teams").
-9. Transfers: does the limit count every move, or only how the final squad differs from the one the
-   window started with? (Sell A for B, save, then sell B for A: 2 used, or 0?)
+9. ~~Reversed transfers~~: only the final squad's difference from the window's start counts
+   (answered 2026-12-17).
 
 ## Sources
 
