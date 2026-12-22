@@ -62,6 +62,8 @@ class FakeAPI:
 
     def get(self, url):
         self.calls.append(url)
+        if url not in self.routes:
+            return 404, b""
         return 200, json.dumps({"data": self.routes[url]}).encode()
 
 
@@ -178,14 +180,77 @@ def test_shares_at_most_four_players_with_our_other_teams(con):
     """The best squad is the current one plus the market's best; another team of ours holds 8 of
     those, so the plan may keep only 4 of them."""
     other = {1, 2, 3, 4, 5, 6, 7, 8}
-    e = agent.plan(FakeAPI(), con, None, NOW, "xp", budget=200.0, others=[other])
-    assert e["shared"] == [4]
+    e = agent.plan(FakeAPI(), con, None, NOW, "xp", budget=200.0, others={"value": other})
+    assert e["shared"] == {"value": 4}
 
 
 def test_never_forced_to_trade_away_existing_overlap(con):
     other = {i for i, _ in SQUAD}  # identical squads already
-    e = agent.plan(FakeAPI(trades_used=4), con, TEAM, NOW, "xp", others=[other])
-    assert e["shared_cap"] == [11] and e["trades"] == []
+    e = agent.plan(FakeAPI(trades_used=4), con, TEAM, NOW, "value", others={"xp": other})
+    assert e["shared_cap"] == {"xp": 11} and e["trades"] == []
+
+
+def test_shared_caps_come_down_as_fast_as_the_transfers_allow():
+    current, planned, later = set(range(1, 12)), set(range(1, 9)), set(range(4, 10))  # 8 and 6 shared
+    caps, relaxed = agent.shared_caps(current, 4, {"xp": planned}, {"heat": later})
+    assert caps == {"xp": 4, "heat": 6} and relaxed == {"xp": 8, "heat": 6}
+    assert agent.shared_caps(current, 2, {"xp": planned}, {})[0] == {"xp": 6}
+    assert agent.shared_caps(set(), None, {"xp": planned}, {})[0] == {"xp": 4}  # a new team
+
+
+def test_a_team_sheds_players_it_shares_with_a_planned_team(con):
+    # The other team's plan holds 8 of ours; with 2 transfers left we can only come down to 6.
+    e = agent.plan(FakeAPI(trades_used=2), con, TEAM, NOW, "value", others={"xp": set(range(1, 9))})
+    assert e["shared_cap"] == {"xp": 6} and e["shared"] == {"xp": 6}
+    e = agent.plan(FakeAPI(), con, TEAM, NOW, "value", others={"xp": set(range(1, 9))})
+    assert e["shared"] == {"xp": 4}
+
+
+def test_when_the_market_cannot_bring_the_overlap_down_it_at_least_does_not_grow(con):
+    api = FakeAPI()
+    api.routes[players_url(MD)] = PLAYERS[:11] + [listed(25, "C", "E", 30)]  # nobody to buy
+    e = agent.plan(api, con, TEAM, NOW, "value", others={"xp": {i for i, _ in SQUAD}})
+    assert e["shared_cap"] == {"xp": 11} and e["trades"] == [] and "plan" in e
+
+
+def test_teams_are_planned_xp_then_buy_low_then_heat_each_against_those_before(con, monkeypatch, tmp_path):
+    calls = []
+
+    def fake_plan(fetcher, con, team_id, now, obj, budget, others, scores, later):
+        calls.append((obj, sorted(others), sorted(later)))
+        ids = {"xp": [1, 2, 3], "value": [3, 4, 5], "heat": [5, 6, 1]}[obj]
+        players = [{"id": i} for i in ids]
+        return {
+            "objective": obj,
+            "matchday": 18,
+            "matchday_id": MD,
+            "decision": "x",
+            "at": NOW.isoformat(),
+            "team": "agent",
+            "plan": {"roster_body": {"players": players}},
+        }
+
+    api = FakeAPI()
+    for t in (1, 2, 3):
+        api.routes[agent.roster_url(t, MD)] = api.routes[agent.roster_url(TEAM, MD)]
+    monkeypatch.setattr(agent, "plan", fake_plan)
+    monkeypatch.setattr(agent, "FantasyFetcher", lambda **kw: api)
+    monkeypatch.setattr(agent, "session", lambda token: None)
+    monkeypatch.setattr(agent, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent, "_report", lambda entry, path, brief=False: None)
+    duckdb.connect(str(tmp_path / "warehouse.duckdb")).close()
+    monkeypatch.setenv("EL_AGENT_MODE", "dry-run")
+    monkeypatch.setenv("EL_FANTASY_TOKEN", "t")
+    monkeypatch.setenv("EL_AGENT_TEAMS", "3:heat,1:xp,2:value")
+    assert agent.main([]) == 0
+    assert calls == [
+        ("xp", [], ["heat", "value"]),
+        ("value", ["xp"], ["heat"]),
+        ("heat", ["value", "xp"], []),
+    ]
+    written = [json.loads(f.read_text()) for f in sorted((tmp_path / "journal" / "agent").glob("*.json"))]
+    shares = {e["objective"]: e["shared_with"] for e in written}
+    assert shares["xp"] == {"value": 1, "heat": 1} and shares["heat"] == {"xp": 1, "value": 1}
 
 
 def test_the_line_up_as_set_is_journalled(con):
@@ -315,3 +380,29 @@ def test_el_out_matches_accents_case_and_unique_surnames_only():
     assert [p["id"] for p in marked if p.get("is_injured")] == [1, 2, 4]
     assert out == {"out": ["Zacharie Pérrin", "Kenan Kamenjas", "Bob Smith"], "unknown": ["Smith"]}
     assert all("is_injured" not in p for p in people)  # the game's list is left as it was
+
+
+def test_in_a_window_transfers_count_against_the_squad_it_started_with(con):
+    # Started the window with 1-11; bought 24 (injured since), 21, 22, 23 for 1, 2, 5, 6: 4 of 4 used.
+    # Swapping 24 back to 1 restores a starting player, so it's free: the plan does it.
+    current = [24, 21, 3, 4, 22, 23, 7, 8, 9, 10, 11]
+    api = FakeAPI(trades_used=4, roster=current)
+    api.routes[agent.roster_url(TEAM, MD - 1)] = {"players": [{"id": i} for i, _ in SQUAD]}
+    e = agent.plan(api, con, TEAM, NOW)
+    assert e["trades_left"] == 0
+    outs, ins = {t["out_id"] for t in e["trades"]}, {t["in_id"] for t in e["trades"]}
+    assert 24 in outs and ins <= {i for i, _ in SQUAD}  # back to players it started with
+    assert e["window"]["max"] == 4 and e["window"]["changes"] <= 4
+    # Without the window's start the game's counter is all we have: nothing can move.
+    api = FakeAPI(trades_used=4, roster=current)
+    assert agent.plan(api, con, TEAM, NOW)["trades"] == [] and "window" not in agent.plan(api, con, TEAM, NOW)
+
+
+def test_players_bought_this_window_can_be_swapped_to_cut_the_overlap(con):
+    # 0 transfers left by the game's count, but 21 and 22 came in this window: swapping them is free,
+    # so the overlap with the planned team (8) must come down by those two.
+    current = [21, 2, 3, 4, 22, 6, 7, 8, 9, 10, 11]  # 21 (G) for 1, 22 (F) for 5
+    api = FakeAPI(trades_used=4, roster=current)
+    api.routes[agent.roster_url(TEAM, MD - 1)] = {"players": [{"id": i} for i, _ in SQUAD]}
+    e = agent.plan(api, con, TEAM, NOW, "value", others={"xp": {21, 22, 2, 3, 4, 6, 7, 8}})
+    assert e["shared_cap"] == {"xp": 6} and e["shared"]["xp"] <= 6

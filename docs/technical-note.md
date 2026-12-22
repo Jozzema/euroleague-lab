@@ -347,7 +347,15 @@ Guardrails:
   by a notice (6.1). The next run reads the team back, so the journal shows whether the plan was
   applied: a record of the model against the human's own calls before the agent writes anything.
 - **Diversified.** Each team shares at most four players with each of the others, so the three
-  objectives are tested on genuinely different squads.
+  objectives are tested on genuinely different squads. The teams are planned one after the other,
+  xP, then Buy Low, then Heat Check, each against the squads already planned for the teams before
+  it: xP keeps its own optimum, and a team that shares more than four comes down as fast as its
+  transfers allow (each transfer can drop one shared player). If budget or positions don't allow
+  that, it may at least not share more than now. In an unlimited window, the transfers count against
+  the squad the window started with (the previous matchday's roster), so players bought earlier in
+  the window can be swapped again for free. A backtest over rounds 4 to 18 of 2026-27 (2026-12-22)
+  chose this: planned independently, xP and Buy Low shared 9.5 players on average; in this order,
+  four, at a cost of about 4 expected points a round across the three teams, all of it outside xP.
 - **Limits.** Within the game's rules only; a kill switch (`EL_AGENT_MODE`, and `EL_LIVE` for the
   cloud runs); the fetcher's call budget, pauses between calls and no retry on HTTP 429.
 

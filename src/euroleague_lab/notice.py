@@ -29,6 +29,7 @@ from euroleague_lab.live import latest_schedule, lock_day, turn_locks
 MADRID = ZoneInfo("Europe/Madrid")
 MAX_AGE = timedelta(hours=3)  # older plans are stale: the run that made them is not this one
 LABEL = {"xp": "xP", "heat": "Heat Check", "value": "Buy Low"}
+ORDER = ("xp", "value", "heat")  # the planning order (agent.PLAN_ORDER)
 GOAL = {
     "xp": "most expected points",
     "heat": "best chance of a top round score",
@@ -223,6 +224,19 @@ def _arrow(now, plan, fmt) -> str:
     return f"{fmt(now)} → **{fmt(plan)}**"
 
 
+def _shared(e: dict) -> str:
+    """Players in common with each of our other teams' plans (older entries: a bare list)."""
+    if e.get("shared_with"):
+        return " · ".join(
+            f"{LABEL.get(o, o)} {n}"
+            for o, n in sorted(
+                e["shared_with"].items(), key=lambda x: ORDER.index(x[0]) if x[0] in ORDER else 9
+            )
+        )
+    shared = e.get("shared")
+    return ", ".join(map(str, shared.values() if isinstance(shared, dict) else shared)) if shared else ""
+
+
 def _summary(entries: list[dict]) -> list[str]:
     """One column per team: the numbers each objective is judged by, now and with the plan."""
     es = [e for e in entries if "plan" in e]
@@ -269,7 +283,11 @@ def _summary(entries: list[dict]) -> list[str]:
     def transfers(e):
         if e.get("turn"):
             return f"none (turn {e['turn']}: line-up only)"
-        return f"{len(e.get('trades') or [])} of {e.get('trades_left', '?')}"
+        n = len(e.get("trades") or [])
+        if e.get("window"):  # counted against the window's starting squad: swaps can undo earlier ones
+            w = e["window"]
+            return f"{n} swap{'s' if n != 1 else ''}; window {w['changes']} of {w['max']} after them"
+        return f"{n} of {e.get('trades_left', '?')}"
 
     rows = [
         ("Goal", lambda e: GOAL.get(e["objective"], "")),
@@ -288,7 +306,7 @@ def _summary(entries: list[dict]) -> list[str]:
             lambda e: _arrow(keep(e, "rise"), e["plan"].get("rise"), lambda v: f"{v:+.1f}"),
         ),
         ("Credits", credits),
-        ("Shared with the others", lambda e: ", ".join(map(str, e["shared"])) if e.get("shared") else ""),
+        ("Shared with the others", _shared),
     ]
     out = [_row(["", *(f"**{LABEL.get(e['objective'], e['objective'])}**" for e in es)])]
     out.append("|---|" + "---|" * len(es))
