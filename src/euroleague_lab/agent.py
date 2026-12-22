@@ -59,6 +59,9 @@ OBJECTIVES = ("xp", "heat", "value")
 PROJECTIONS = ("baseline", "model")
 # Diversification (decided 2026-12-13): our teams share at most this many players with each other.
 MAX_SHARED = 4
+# Planning order (decided 2026-12-22, overlap study): each team plans against the squads already
+# planned for the teams before it, so xP keeps its own optimum and the others diversify around it.
+PLAN_ORDER = ("xp", "value", "heat")
 # league_statuses in /games/7/config (observed 2026-12-13)
 STATUS = {
     1: "trades_open",
@@ -303,13 +306,18 @@ def plan(
     now: datetime,
     objective_name: str = "xp",
     budget: float | None = None,
-    others: list[set[int]] = (),
+    others: dict[str, set[int]] | None = None,
     scores: dict[int, float | None] | None = None,
+    later: dict[str, set[int]] | None = None,
 ) -> dict:
     """One planning pass for one team. Returns the journal entry. With team_id None, plans a new team
-    with `budget` (no team calls). `others` are our other teams' squads: the plan shares at most
-    MAX_SHARED players with each (or no more than it already does). Between turns it re-sets the
-    line-up instead (`scores` caches the points already scored, shared across teams)."""
+    with `budget` (no team calls). Between turns it re-sets the line-up instead (`scores` caches the
+    points already scored, shared across teams).
+
+    Diversification (shared_caps): `others` are the squads already planned for our teams before this
+    one; the plan shares at most MAX_SHARED players with each, coming down to it as fast as this team's
+    transfers allow. `later` are the current squads of the teams planned after it: with those it may
+    not share more than it does now (they come down to the cap themselves when their turn comes)."""
     config = _get(fetcher, config_url())
     md = config["current_matchday"]
     entry = {
@@ -335,8 +343,10 @@ def plan(
         roster = _get(fetcher, roster_url(team_id, md["id"]))
         current = [p["id"] for p in roster.get("players") or []]
         lineup = roster.get("players") or []
-        trades_left = int(team["max_num_trades_per_matchday"]) - int(team.get("trades") or 0)
+        max_trades = int(team["max_num_trades_per_matchday"])
+        trades_left = max_trades - int(team.get("trades") or 0)
         budget = float(team["credits"])
+        start = window_start(fetcher, team_id, md["id"])
     players, out = ruled_out(_get(fetcher, players_url(md["id"])), md["number"])
     if out:
         entry["ruled_out"] = out
@@ -353,16 +363,33 @@ def plan(
     if team_id is not None:
         entry["lineup"] = _lineup(lineup, by_id)
 
-    overlap = [(o, max(MAX_SHARED, len(o & set(current)))) for o in others]
-    entry["shared_cap"] = [k for _, k in overlap]
+    # The game counts a window's transfers against the squad it started with (game-rules.md): players
+    # bought this window can be swapped again for free, and buying back a player sold is no transfer.
+    windowed = team_id is not None and start is not None and len(start) == len(current)
+    reach = trades_left
+    if windowed:
+        reach = trades_left + len(set(current) - start)
+    caps, relaxed = shared_caps(set(current), reach, others or {}, later or {})
+    entry["shared_cap"] = caps
+    groups = {**(others or {}), **(later or {})}
     try:
+        keep = None
         if current:
             keep = solve([by_id[i] for i in current if i in by_id], budget=1e9, value=value)
             entry["keep"] = _describe(keep)
-            best = solve(pool, budget, current=current, max_changes=trades_left, value=value, overlap=overlap)
-        else:
-            keep = None
-            best = solve(pool, budget, value=value, overlap=overlap)
+        moves = {"current": current, "max_changes": trades_left} if current else {}
+        if windowed:
+            moves = {"current": sorted(start), "max_changes": max_trades}
+        try:
+            best = solve(
+                pool, budget, value=value, overlap=[(groups[k], c) for k, c in caps.items()], **moves
+            )
+        except Infeasible:
+            # Budget or positions don't allow coming down that fast: at least don't share more.
+            entry["shared_cap"] = relaxed
+            best = solve(
+                pool, budget, value=value, overlap=[(groups[k], c) for k, c in relaxed.items()], **moves
+            )
     except Infeasible as e:
         entry["decision"] = f"none: infeasible ({e})"
         return entry
@@ -370,7 +397,9 @@ def plan(
     out = [i for i in current if i not in {p.id for p in best.players}]
     inc = [p for p in best.players if p.id not in set(current)]
     entry["plan"] = _describe(best)
-    entry["shared"] = [len(o & {p.id for p in best.players}) for o in others]
+    if windowed:
+        entry["window"] = {"changes": len(start - {p.id for p in best.players}), "max": max_trades}
+    entry["shared"] = {k: len(o & {p.id for p in best.players}) for k, o in groups.items()}
     entry["trades"] = [
         {
             "out": by_id[o].name,
@@ -387,6 +416,30 @@ def plan(
         "would save the plan" if (out or keep is None) else "would keep the squad, set line-up"
     )
     return entry
+
+
+def window_start(fetcher, team_id: int, matchday_id: int) -> set[int] | None:
+    """The squad this transfer window started from: the team's roster in the previous matchday
+    (matchday ids run consecutively, 1528 for R1 to 1546 for R19). None if it isn't served."""
+    try:
+        players = _get(fetcher, roster_url(team_id, matchday_id - 1)).get("players") or []
+    except RuntimeError:
+        return None
+    return {p["id"] for p in players} or None
+
+
+def shared_caps(
+    current: set[int], trades_left: int | None, others: dict[str, set[int]], later: dict[str, set[int]]
+) -> tuple[dict[str, int], dict[str, int]]:
+    """How many players the plan may share with each of our other teams, and the fallback when that's
+    infeasible (no more than now). Against a squad already planned: MAX_SHARED, or as close to it as
+    this team's transfers get (each one can drop a shared player). Against a later team's current
+    squad: no more than now."""
+    now = {k: len(o & current) for k, o in {**others, **later}.items()}
+    relaxed = {k: max(MAX_SHARED, n) for k, n in now.items()}
+    reach = len(current) if trades_left is None else trades_left
+    caps = {k: max(MAX_SHARED, now[k] - reach) for k in others} | {k: relaxed[k] for k in later}
+    return caps, relaxed
 
 
 def turn_score(fetcher, player_id: int, matchday_id: int) -> float | None:
@@ -529,8 +582,15 @@ def _report(entry: dict, path: Path, brief: bool = False):
         )
         print(f"  starters {', '.join(pl['starters'])}; sixth {pl['sixth']}")
         print(f"  bench {', '.join(pl['bench'])}; coach {pl['coach']}")
-        print(f"  shared with our other teams: {entry.get('shared')}")
+        print(f"  shared with our other teams: {entry.get('shared_with', entry.get('shared'))}")
     print(f"  journal: {path}")
+
+
+def _planned_ids(entry: dict, current: set[int]) -> set[int]:
+    """The squad a team will have if its plan is applied (its current squad if there is no plan)."""
+    if "plan" not in entry:
+        return current
+    return {p["id"] for p in entry["plan"]["roster_body"]["players"]}
 
 
 def main(argv=None) -> int:
@@ -568,9 +628,23 @@ def main(argv=None) -> int:
             for tid, _ in teams
         }
         scores: dict[int, float | None] = {}
-        for team_id, obj in runs:
-            others = [s for tid, s in squads.items() if tid != team_id and s]
-            entry = plan(fetcher, con, team_id, datetime.now(UTC), obj, args.budget, others, scores)
+        planned: dict[str, set[int]] = {}
+        entries = []
+        runs = sorted(runs, key=lambda r: PLAN_ORDER.index(r[1]))
+        for n, (team_id, obj) in enumerate(runs):
+            later = {o: squads[t] for t, o in runs[n + 1 :] if squads.get(t)}
+            others = {o: s for o, s in planned.items()}
+            if team_id is None:  # a new team: against all our teams as they are
+                others = {o: squads[t] for t, o in teams if squads.get(t)}
+            entry = plan(fetcher, con, team_id, datetime.now(UTC), obj, args.budget, others, scores, later)
+            planned[obj] = _planned_ids(entry, squads.get(team_id, set()))
+            entries.append(entry)
+        for entry in entries:  # shares among the final plans, for the notice
+            if "plan" in entry:
+                mine = planned.get(entry["objective"], set())
+                entry["shared_with"] = {
+                    o: len(mine & s) for o, s in planned.items() if o != entry["objective"]
+                }
             _report(entry, journal(root, entry), brief=args.brief)
     except TokenExpired:
         print("HTTP 401: the token in .env is missing or expired.", file=sys.stderr)

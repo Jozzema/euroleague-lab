@@ -118,6 +118,11 @@ def test_the_summary_compares_the_teams_on_what_each_goal_is_judged_by():
     assert row(text, "") == "| | **xP** | **Heat Check** |"
     assert row(text, "Goal") == "| Goal | most expected points | best chance of a top round score |"
     assert row(text, "Transfers") == "| Transfers | 0 of 4 | 1 of 4 |"
+    heat["window"] = {"changes": 7, "max": 11}  # unlimited window: the count from its starting squad
+    assert row(notice.render([xp, heat], LOCKS, None), "Transfers") == (
+        "| Transfers | 0 of 4 | 1 swap; window 7 of 11 after them |"
+    )
+    del heat["window"]
     assert row(text, "Formation") == "| Formation | **2-2-1** | **2-2-1** |"
     assert row(text, "Captain") == "| Captain | A (G) → **B (G)** | **A (G)** |"
     assert (
@@ -130,6 +135,12 @@ def test_the_summary_compares_the_teams_on_what_each_goal_is_judged_by():
     assert row(text, "Owned by (average)") == "| Owned by (average) | 20% → **10%** | 20% → **5%** |"
     assert row(text, "Expected value rise") == "| Expected value rise | +0.4 → **+0.9** | +0.4 → **+0.9** |"
     assert row(text, "Credits") == "| Credits | 104.1 of 104.8 (0.7 left) | 104.1 of 104.8 (0.7 left) |"
+    xp["shared_with"], heat["shared_with"] = {"heat": 3, "value": 4}, {"xp": 3, "value": 2}
+    text = notice.render([xp, heat], LOCKS, None)
+    assert (
+        row(text, "Shared with the others")
+        == "| Shared with the others | Buy Low 4 · Heat Check 3 | xP 3 · Buy Low 2 |"
+    )
 
 
 def test_the_same_six_in_another_formation_shows_the_formation_as_set():
