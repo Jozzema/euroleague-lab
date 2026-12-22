@@ -52,3 +52,12 @@ def test_publish_upserts_by_matchday_and_turn():
     assert s.url == "https://x.supabase.co/rest/v1/turn_lock?on_conflict=matchday_id,turn"
     assert "merge-duplicates" in s.headers["Prefer"]
     assert len(s.json) == 2
+
+
+def test_a_lock_day_is_the_madrid_date_of_a_turn_lock():
+    from datetime import UTC, datetime
+
+    rows = [{"locks_at": "2026-12-22T23:29:00+00:00"}]  # Wed 23 Dec 00:29 in Madrid
+    assert not live.lock_day(rows, datetime(2026, 12, 22, 9, 0, tzinfo=UTC))
+    assert live.lock_day(rows, datetime(2026, 12, 23, 8, 0, tzinfo=UTC))
+    assert not live.lock_day([], datetime(2026, 12, 23, 8, 0, tzinfo=UTC))

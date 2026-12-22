@@ -191,7 +191,39 @@ def test_never_forced_to_trade_away_existing_overlap(con):
 def test_the_line_up_as_set_is_journalled(con):
     # Court positions 1-6 score in full; the notice compares them with the plan.
     e = agent.plan(FakeAPI(), con, TEAM, NOW)
-    assert e["lineup"] == {"captain": "P 2", "full": sorted(f"P {i}" for i in range(1, 7))}
+    assert e["lineup"]["captain"] == "P 2"
+    assert e["lineup"]["full"] == sorted(f"P {i}" for i in range(1, 7))
+    # Every slot and position, so the notice can show the squad as set part by part.
+    assert e["lineup"]["slots"] == {f"P {i}": i for i in range(1, 12)}
+    assert e["lineup"]["pos"]["P 9"] == "C" and e["lineup"]["pos"]["P 11"] == "HC"
+    assert e["plan"]["detail"]["P 21"] == {"pos": "G", "xp": 30.0, "price": 8.0, "rise": 0.85}
+
+
+def test_el_out_rules_players_out_for_the_round_it_names(con, monkeypatch):
+    # 21 and 22 are the 30-point buys; ruled out (full name, then a surname, any case), they're not.
+    monkeypatch.setenv("EL_OUT", " r18: p 21 ,22, Nobody ")
+    e = agent.plan(FakeAPI(), con, TEAM, NOW)
+    ins = {t["in_id"] for t in e["trades"]}
+    assert not ins & {21, 22} and 23 in ins
+    assert e["ruled_out"] == {"out": ["P 21", "P 22"], "unknown": ["Nobody"]}
+
+
+def test_el_out_for_another_round_is_ignored_and_says_so(con, monkeypatch):
+    monkeypatch.setenv("EL_OUT", "R17: P 21")
+    e = agent.plan(FakeAPI(), con, TEAM, NOW)
+    assert 21 in {t["in_id"] for t in e["trades"]}
+    assert e["ruled_out"] == {"ignored": "EL_OUT is for R17, this is R18"}
+    monkeypatch.setenv("EL_OUT", "P 21")  # no round: not applied
+    e = agent.plan(FakeAPI(), con, TEAM, NOW)
+    assert 21 in {t["in_id"] for t in e["trades"]} and "not understood" in e["ruled_out"]["ignored"]
+    monkeypatch.delenv("EL_OUT")
+    assert "ruled_out" not in agent.plan(FakeAPI(), con, TEAM, NOW)
+
+
+def test_el_out_between_turns_benches_one_of_ours(con, monkeypatch):
+    monkeypatch.setenv("EL_OUT", "R18: P 3")  # a starter still to play
+    e = agent.plan(BetweenTurns(), con, TEAM, NOW, scores={})
+    assert "P 3" in e["plan"]["bench"] and e["ruled_out"] == {"out": ["P 3"]}
 
 
 class BetweenTurns(FakeAPI):
@@ -270,3 +302,16 @@ def test_unknown_projection_is_refused(con, monkeypatch):
     monkeypatch.setenv("EL_PROJECTION", "magic")
     with pytest.raises(agent.Refused):
         agent.projected_pool(con, [], NOW)
+
+
+def test_el_out_matches_accents_case_and_unique_surnames_only():
+    people = [
+        {"id": 1, "first_name": "Zacharie", "last_name": "Pérrin"},
+        {"id": 2, "first_name": "Kenan", "last_name": "Kamenjas"},
+        {"id": 3, "first_name": "Ann", "last_name": "Smith"},
+        {"id": 4, "first_name": "Bob", "last_name": "Smith"},
+    ]
+    marked, out = agent.ruled_out(people, 19, "R19: zacharie perrin, KAMENJAS, Smith, Bob Smith")
+    assert [p["id"] for p in marked if p.get("is_injured")] == [1, 2, 4]
+    assert out == {"out": ["Zacharie Pérrin", "Kenan Kamenjas", "Bob Smith"], "unknown": ["Smith"]}
+    assert all("is_injured" not in p for p in people)  # the game's list is left as it was

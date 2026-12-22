@@ -74,6 +74,7 @@ To set them up on your fork:
 | `EL_LIVE` | `on`: the master switch; unset or anything else, nothing runs |
 | `EL_AGENT_MODE` | `dry-run` (`off` skips planning) |
 | `EL_PROJECTION` | `baseline` (default) or `model` (technical note 3.2; needs the EuroLeague box scores in the warehouse, falls back to the baseline without them). In the scheduled runs it is a repository variable; `model` also makes planning runs pull the recent box scores and fetch new ones |
+| `EL_OUT` | optional: players to treat as out for one round, ahead of the game's injury flag, e.g. `R19: Zacharie Perrin, Kenan Kamenjas` (full names or unique surnames). Ignored in any other round, so it expires on its own; the notice names who it applied to and flags a name it can't find |
 
 Then start a first run by hand: `gh workflow run fantasy.yml -f job=daily`. With an empty bucket it
 fetches the season's history itself and uploads it. Check that the `turn_lock` table now lists the
