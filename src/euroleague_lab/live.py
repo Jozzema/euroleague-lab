@@ -1,6 +1,7 @@
 """Glue for the unattended runs (GitHub Actions, started by the scheduler in Supabase).
 
     python -m euroleague_lab.live locks     # publish the current matchday's turn locks to Supabase
+    python -m euroleague_lab.live lock-day  # "yes" if a turn of the current matchday locks today (Madrid)
 
 A turn locks one minute before its first tip-off (game-rules.md). The scheduler (sql/supabase/) starts
 a pre-lock run before each published lock, so P(playing) and the agent's plan are as fresh as possible.
@@ -11,8 +12,9 @@ import gzip
 import json
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 from dotenv import load_dotenv
@@ -21,6 +23,7 @@ from euroleague_lab.config import REPO, data_dir
 from euroleague_lab.fantasy import SEASON
 
 LOCK_BEFORE = timedelta(minutes=1)
+MADRID = ZoneInfo("Europe/Madrid")
 
 
 def _ts(s: str) -> datetime:
@@ -42,6 +45,13 @@ def turn_locks(schedule: dict) -> list[dict]:
                 }
             )
     return rows
+
+
+def lock_day(rows: list[dict], now: datetime) -> bool:
+    """Whether one of these turn locks falls on today's date in Madrid. Plans and notices only matter
+    on such days: a transfer window's last day, and the days between turns."""
+    today = now.astimezone(MADRID).date()
+    return any(_ts(r["locks_at"]).astimezone(MADRID).date() == today for r in rows)
 
 
 def latest_schedule(root: Path) -> dict | None:
@@ -72,8 +82,12 @@ def publish(rows: list[dict], url: str, key: str, session=None):
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("command", choices=("locks",))
-    ap.parse_args(argv)
+    ap.add_argument("command", choices=("locks", "lock-day"))
+    args = ap.parse_args(argv)
+    if args.command == "lock-day":
+        schedule = latest_schedule(data_dir())
+        print("yes" if schedule and lock_day(turn_locks(schedule), datetime.now(UTC)) else "no")
+        return 0
     load_dotenv(REPO / ".env")
     url, key = os.environ.get("SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_KEY")
     if not url or not key:

@@ -359,7 +359,7 @@ machine, pulls the archive it needs from Supabase Storage and pushes back what i
 
 | When (Madrid time) | Run | What happens |
 |---|---|---|
-| 09:00 every day | `daily` | points history, snapshot, a plan for each team; a notice if the moves changed |
+| 09:00 every day | `daily` | points history and snapshot; on a day a turn locks, also a plan for each team and a notice if the moves changed |
 | 17:45 every day | `snapshot` | ownership, availability and injuries recorded; lock times refreshed |
 | ~25 min before each turn locks | `prelock` | fresh snapshot and plans: the last chance to catch a late injury |
 | between turns | `daily` / `prelock` | the line-up re-solved with the scores already in (4.4) |
@@ -380,21 +380,36 @@ sequenceDiagram
     GA->>Game: next run reads the teams back
 ```
 
-**The notice** (`notice.py`) lists, per team, only what would change points: transfers (with prices,
-trades left and the projected gain), a new captain, or a different set of the six who score in full.
-Swapping the sixth man with a starter is not an action, since both score in full. It looks like this:
+**Only on lock days.** Plans and notices matter on the days a turn locks: a transfer window's last
+day (the morning run and the pre-lock run) and the days between turns. On the other days the runs only
+record points and snapshots: unlike a daily market, nothing between rounds needs a decision.
+
+**The notice** (`notice.py`) opens with one table comparing the three teams on what each objective is
+judged by, the squad as set against the plan: expected points, spread, a good day (the 90th
+percentile, what Heat Check plays for), average ownership, expected value rise (what Buy Low plays
+for), credits, formation and captain. Then, for each team with something to do, its squad now and
+with the plan side by side, part by part, every player with his position and expected points:
 
 ```markdown
-### R18: transfers lock Tue 22 Dec 17:59 (Madrid)
+| | **xP** | **Heat Check** |
+|---|---|---|
+| Formation | 1-2-2 → **1-3-1** | **2-1-2** |
+| Expected points | 133.1 → **156.4** (+23.4) | 141.6 → **146.5** (+4.9) |
+| Spread (sd) | 32.8 → **30.2** | 33.5 → **33.3** |
+| Good day (1 in 10) | 175 → **195** | 184 → **189** |
 
-**xP**: 1 transfer (of 4 left), +3.2 projected points
-- out **Player A** (9.0) → in **Player B** (11.5)
-- captain **Player C** (now Player D)
-- starters …; sixth man …
-- bench …; coach …
+#### xP: 10 transfers, +23.4 expected points
 
-**Heat Check**: nothing to do. The team as set is the plan.
+| | Now | Plan | Points |
+|---|---|---|---|
+| Starters | Moses Wright (C) | Moses Wright (C) | 22.2 |
+| | ~~Evan Fournier (G)~~ | **Justin Robinson (G)** 🆕 | 15.6 |
+| Sixth man | ~~Kenan Kamenjas (C)~~ | **Aliou Diarra (C)** 🆕 | 18.3 |
 ```
+
+Only what changes points counts as an action: transfers, a new captain, or a different set of the six
+who score in full. Swapping the sixth man with a starter is not an action, since both score in full.
+Between turns the table shows what each player already scored, and the odds behind each bench call.
 
 **Silence means the plan holds.** Each notice carries a fingerprint of its actions (matchday, turn,
 and each team's moves) and is archived once posted. A run posts only when the fingerprint differs from

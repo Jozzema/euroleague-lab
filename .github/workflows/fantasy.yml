@@ -2,12 +2,15 @@ name: fantasy
 # Unattended runs, started by the scheduler in Supabase (sql/supabase/001_scheduler.sql); GitHub's
 # cron below is only a late fallback for the daily run.
 #   snapshot: ownership, P(playing), injuries as of now; publish the turn locks
-#   daily:    points history, snapshot, then the agent's dry-run plans
+#   daily:    points history, snapshot, then the agent's dry-run plans on a lock day
 #   prelock:  snapshot, then the agent's plans (shortly before a turn locks)
-# After a plan, a notice goes to a private desk issue when the suggested moves changed (notice.py).
+# Plans and notices only on a day a turn locks (a window's last day, the days between turns): between
+# rounds there's no market to follow. After a plan, a notice goes to a private desk issue when the
+# suggested moves changed (notice.py).
 # Repository variables: EL_LIVE=on is the master switch (unset: nothing runs); EL_AGENT_MODE only
 # allows off / dry-run, so the agent never writes to the game; EL_PROJECTION=model has the agent use the
-# projection model (it then also pulls the recent box scores and fetches the new games'), else baseline.
+# projection model (it then also pulls the recent box scores and fetches the new games'), else baseline;
+# EL_OUT ("R19: Name, Name") rules players out for that round ahead of the game's injury flag.
 on:
   workflow_dispatch:
     inputs:
@@ -37,6 +40,7 @@ jobs:
       EL_AGENT_TEAMS: ${{ secrets.EL_AGENT_TEAMS }}
       EL_AGENT_MODE: ${{ vars.EL_AGENT_MODE || 'off' }}
       EL_PROJECTION: ${{ vars.EL_PROJECTION || 'baseline' }}
+      EL_OUT: ${{ vars.EL_OUT }}
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
       PYTHONDONTWRITEBYTECODE: "1"
@@ -46,13 +50,23 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv venv -p 3.12 .venv && uv pip install -p .venv -e .
       - name: pull archive
+        run: .venv/bin/python -m euroleague_lab.sync pull --latest-trends
+      - name: plan today?
+        # The pre-lock run always plans; the daily run only on a day a turn locks.
         run: |
-          if [ "$JOB" != snapshot ] && [ "$EL_PROJECTION" = model ]; then el=--euroleague; else el=; fi
-          .venv/bin/python -m euroleague_lab.sync pull --latest-trends $el
+          plan=no
+          if [ "$JOB" = prelock ]; then plan=yes
+          elif [ "$JOB" = daily ] && [ "$(.venv/bin/python -m euroleague_lab.live lock-day)" = yes ]; then plan=yes
+          fi
+          echo "PLAN=$plan" >> "$GITHUB_ENV"
+          echo "plan today: $plan"
+      - name: pull recent box scores
+        if: env.PLAN == 'yes' && env.EL_PROJECTION == 'model'
+        run: .venv/bin/python -m euroleague_lab.sync pull --latest-trends --euroleague
       - name: new EuroLeague box scores
         # The current season's game list, then one paced call per newly played game (a round is 10).
         # A failure only leaves the model a few games behind, so the run goes on without them.
-        if: env.JOB != 'snapshot' && env.EL_PROJECTION == 'model'
+        if: env.PLAN == 'yes' && env.EL_PROJECTION == 'model'
         continue-on-error: true
         run: |
           season=$(.venv/bin/python -c 'from euroleague_lab.fantasy import SEASON; print(SEASON)')
@@ -65,7 +79,7 @@ jobs:
       - name: publish turn locks
         run: .venv/bin/python -m euroleague_lab.live locks
       - name: agent (dry-run)
-        if: env.JOB != 'snapshot'
+        if: env.PLAN == 'yes'
         run: |
           .venv/bin/python -m euroleague_lab.build
           .venv/bin/python -m euroleague_lab.agent --brief
@@ -74,7 +88,7 @@ jobs:
         # EL_DESK_TOKEN, a token that can only comment there), only when the actions changed. Both are
         # secrets so the public log shows neither; the plans themselves only go to the issue.
         # A failed post fails the step (GitHub emails) and isn't recorded, so the next run tries again.
-        if: env.JOB != 'snapshot'
+        if: env.PLAN == 'yes'
         env:
           GH_TOKEN: ${{ secrets.EL_DESK_TOKEN }}
           DESK_ISSUE: ${{ secrets.EL_DESK_ISSUE }}

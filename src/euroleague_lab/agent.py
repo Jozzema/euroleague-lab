@@ -13,13 +13,19 @@ would do, the expected gain, the inputs) under <EL_DATA_DIR>/journal/agent/, and
 
 EL_AGENT_MODE in .env is the kill switch: "off" (default) does nothing, "dry-run" plans and journals.
 Any other value is refused: nothing in this repository writes to the game.
+
+EL_OUT names players to treat as out for one round, ahead of the game's own injury flag (the press is
+often a day faster): "R19: Zacharie Perrin, Kenan Kamenjas". Full names or unique surnames, any case or
+accents. It only applies in the round it names, so a forgotten entry expires on its own.
 """
 
 import argparse
 import json
 import math
 import os
+import re
 import sys
+import unicodedata
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -222,6 +228,7 @@ def objective(name: str, pool: list[Player], budget: float) -> tuple[Value, dict
 
 
 def _describe(s: Squad) -> dict:
+    """The squad for the journal; `detail` carries each player's position and numbers for the notice."""
     return {
         "formation_id": s.formation_id,
         "captain": s.captain.name,
@@ -235,6 +242,10 @@ def _describe(s: Squad) -> dict:
         "own_mean": round(sum(p.own for p in s.players) / 11, 3),
         "rise": round(sum(p.rise for p in s.players), 2),
         "roster_body": s.roster_body(),
+        "detail": {
+            p.name: {"pos": p.pos, "xp": round(p.xp, 1), "price": p.price, "rise": round(p.rise, 2)}
+            for p in s.players
+        },
     }
 
 
@@ -244,7 +255,45 @@ def _lineup(roster_players: list[dict], by_id: dict[int, Player]) -> dict:
     return {
         "captain": next((name(p["id"]) for p in roster_players if p.get("is_captain")), None),
         "full": sorted(name(p["id"]) for p in roster_players if 1 <= int(p.get("court_position") or 0) <= 6),
+        # court positions 1-5 start, 6 is the sixth man, 7-10 the bench, 11 the coach
+        "slots": {name(p["id"]): int(p.get("court_position") or 0) for p in roster_players},
+        "pos": {by_id[p["id"]].name: by_id[p["id"]].pos for p in roster_players if p["id"] in by_id},
     }
+
+
+def _norm(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+
+
+def ruled_out(players: list[dict], matchday: int, raw: str | None = None) -> tuple[list[dict], dict]:
+    """EL_OUT applied: the named players marked injured, if the round it names is this one. Returns the
+    players and what was done, for the journal."""
+    raw = os.environ.get("EL_OUT", "") if raw is None else raw
+    if not raw.strip():
+        return players, {}
+    m = re.fullmatch(r"\s*R(\d+)\s*:(.*)", raw, flags=re.S | re.I)
+    if not m:
+        return players, {"ignored": f"EL_OUT not understood (expected 'R19: Name, Name'): {raw!r}"}
+    if int(m.group(1)) != matchday:
+        return players, {"ignored": f"EL_OUT is for R{m.group(1)}, this is R{matchday}"}
+    full = {_norm(f"{p['first_name']} {p['last_name']}"): p["id"] for p in players}
+    surname: dict[str, list[int]] = {}
+    for p in players:
+        surname.setdefault(_norm(p["last_name"]), []).append(p["id"])
+    out, names, unknown = set(), [], []
+    for name in (n.strip() for n in m.group(2).split(",")):
+        if not name:
+            continue
+        key = _norm(name)
+        pid = full.get(key) or (surname[key][0] if len(surname.get(key, [])) == 1 else None)
+        if pid is None:
+            unknown.append(name)
+        else:
+            out.add(pid)
+            names.append(next(f"{p['first_name']} {p['last_name']}" for p in players if p["id"] == pid))
+    marked = [p | {"is_injured": True} if p["id"] in out else p for p in players]
+    return marked, {"out": names, **({"unknown": unknown} if unknown else {})}
 
 
 def plan(
@@ -288,7 +337,9 @@ def plan(
         lineup = roster.get("players") or []
         trades_left = int(team["max_num_trades_per_matchday"]) - int(team.get("trades") or 0)
         budget = float(team["credits"])
-    players = _get(fetcher, players_url(md["id"]))
+    players, out = ruled_out(_get(fetcher, players_url(md["id"])), md["number"])
+    if out:
+        entry["ruled_out"] = out
     pool, entry["projection"] = projected_pool(con, players, now)
     by_id = {p.id: p for p in pool}
     value, params = objective(objective_name, pool, budget)
@@ -364,7 +415,9 @@ def _between_turns(fetcher, con, team_id, config, entry, objective_name, scores)
     entry["turn"] = turn
     team = _get(fetcher, team_url(team_id, md["id"]))
     roster = _get(fetcher, roster_url(team_id, md["id"])).get("players") or []
-    players = _get(fetcher, players_url(md["id"]))
+    players, out = ruled_out(_get(fetcher, players_url(md["id"])), md["number"])
+    if out:
+        entry["ruled_out"] = out
     turn_of = {p["id"]: (p.get("round") or {}).get("number") for p in players}
     pool, entry["projection"] = projected_pool(con, players, datetime.fromisoformat(entry["at"]))
     by_id = {p.id: p for p in pool}
