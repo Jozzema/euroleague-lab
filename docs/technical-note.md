@@ -261,6 +261,25 @@ mean–variance problems over the squad vector $w$:
 - With independent players and $\operatorname{Cov}(f_i, G) \approx o_i\sigma_i^2$ ($o_i$ the share of
   teams owning $i$), each player is worth $s\mu_i + \lambda\sigma_i^2(s^2 - 2so_i)$ in a slot of weight
   $s$, which the squad program of 4.1 takes directly (the Heat Check team).
+- **The coach link** (measured 2026-12-22 on the EuroLeague box scores 2007–2026, regulars only).
+  Teammates' scores barely move together (correlation 0.015): a big night for the club lifts all of
+  them, but they share the shots, and the two cancel. What does move with the club's night is its
+  coach, whose points come from the margin: each player's score correlates 0.27 with his own coach's
+  and −0.27 with the opposing coach's (0.27 in the last five seasons too). Four players and their
+  coach have 1.56 times the variance of the same five from different games; players of one club
+  without the coach, 1.04 times. Tails are close to normal (2.7% of games beyond two standard
+  deviations, against 2.3%). With the coach fixed the link is linear in the players
+  ($2\lambda s\,\rho\,\sigma_i\sigma_c$ for a player of his club, minus that for one of the opponents),
+  so Heat Check solves once per coach.
+- **Choosing $\lambda$.** The planner tries 0, ¼, ½, ¾ and all of the first-order $\lambda$, each with
+  every coach, and keeps the squad with the best odds of beating $b$ against the field:
+  $\Phi\big((\mu - b)/\sqrt{\sigma^2_{\text{linked}} - 2\sum s_i o_i\sigma_i^2 + \sigma_G^2}\big)$, with
+  $b = 230$ and $\sigma_G = 16$ (25th place in the Global ranking over rounds 4–18 of 2026-27: median
+  and spread across rounds). In a walk-forward over those rounds (fresh squads, budget 104), today's
+  first-order $\lambda$ gave up 7.7 expected points against xP for odds of 0.60% a round (xP: 0.48%).
+  Half of it, with the coach link, gave 0.74% for 4.4 points; no variant reached 25th place in those
+  15 rounds, as expected at those odds. Budget is the bigger lever: about one expected point per
+  credit, so 12 credits more would multiply the odds by about 2.5.
 
 ### 4.4 In-round switching (partly built)
 
@@ -393,8 +412,9 @@ day (the morning run and the pre-lock run) and the days between turns. On the ot
 record points and snapshots: unlike a daily market, nothing between rounds needs a decision.
 
 **The notice** (`notice.py`) opens with one table comparing the three teams on what each objective is
-judged by, the squad as set against the plan: expected points, spread, a good day (the 90th
-percentile, what Heat Check plays for), average ownership, expected value rise (what Buy Low plays
+judged by, the squad as set against the plan: last round's points and rank in the Global ranking,
+expected points, spread (Heat Check's with the coach link), a good day (the 90th percentile), Heat
+Check's odds of a top-25 score (what it plays for), average ownership, expected value rise (what Buy Low plays
 for), credits, formation and captain. Then, for each team with something to do, its squad now and
 with the plan side by side, part by part, every player with his position and expected points:
 

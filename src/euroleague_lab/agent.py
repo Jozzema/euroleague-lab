@@ -44,16 +44,31 @@ from euroleague_lab.fantasy import (
     url,
 )
 from euroleague_lab.fetch import RateLimited
-from euroleague_lab.squad import Infeasible, Player, Squad, Value, buy_low, expected_points, heat_check, solve
+from euroleague_lab.squad import (
+    Infeasible,
+    Player,
+    Squad,
+    Value,
+    buy_low,
+    expected_points,
+    heat_check,
+    solve,
+    solve_heat,
+)
 
 MODES = ("off", "dry-run")
 POSITION = {"Guard": "G", "Forward": "F", "Center": "C", "Head Coach": "HC"}
 FORM_WINDOW = 5  # matchdays in the baseline projection
 VAR_WINDOW = 10  # matchdays for each player's variance
 VAR_PRIOR = 5  # pseudo-matchdays of his position's variance mixed in (shrinkage)
-# heat: the round's winning score is taken as Z standard deviations above our own expected score.
-# Hand-set until the matchday leaderboard is read; lambda follows from it (see objective()).
+# heat: the round's winning score is taken as Z standard deviations above our own expected score; the
+# first-order lambda follows from it (see objective()), and each round the planner tries shares of it
+# (squad.RISK_SHARES), keeping the squad with the best odds of beating TARGET_SCORE.
 Z_WIN = 3.5
+# 25th place in the Global ranking, rounds 4-18 of 2026-27: median 230, sd 16 across rounds (observed
+# 2026-12-22). The field's spread around it enters the odds.
+TARGET_SCORE = 230.0
+FIELD_SD = 16.0
 VALUE_HORIZON = 10  # value: matchdays a credit gained now keeps buying points. Hand-set
 OBJECTIVES = ("xp", "heat", "value")
 PROJECTIONS = ("baseline", "model")
@@ -174,6 +189,7 @@ def pool_from(players: list[dict], stats: dict[int, dict]) -> list[Player]:
                 var=round(var, 2),
                 own=float(p.get("popularity") or 0.0),
                 rise=round(expected_rise(pos, price, form if played is None else played, p_play), 3),
+                opp=(p.get("opponent") or {}).get("abbreviation") or "",
             )
         )
     return pool
@@ -219,7 +235,8 @@ def objective(name: str, pool: list[Player], budget: float) -> tuple[Value, dict
         base = solve(pool, budget)
         sigma = squad_var(base) ** 0.5
         lam = round(Z_WIN / (2 * sigma), 4)
-        return heat_check(lam), {"lambda": lam, "z": Z_WIN, "sigma_xp_squad": round(sigma, 1)}
+        params = {"lambda": lam, "z": Z_WIN, "sigma_xp_squad": round(sigma, 1)}
+        return heat_check(lam), params | {"target": TARGET_SCORE, "field_sd": FIELD_SD}
     if name == "value":
         # kappa: points a credit buys per matchday (the budget's shadow price, over 5 credits) times the
         # matchdays it keeps buying them.
@@ -228,6 +245,18 @@ def objective(name: str, pool: list[Player], budget: float) -> tuple[Value, dict
         kappa = round(per_md * VALUE_HORIZON, 3)
         return buy_low(kappa), {"kappa": kappa, "points_per_credit": round(per_md, 3)}
     raise Refused(f"unknown objective {name!r}: one of {OBJECTIVES}")
+
+
+def solver(name: str, value: Value, params: dict):
+    """solve() for this team: Heat Check tries each coach and risk level (squad.solve_heat) and reports
+    what it chose and its odds; the others solve once with their value."""
+
+    def run(pool, budget, **kw) -> tuple[Squad, dict]:
+        if name == "heat":
+            return solve_heat(pool, budget, params["lambda"], params["target"], params["field_sd"], **kw)
+        return solve(pool, budget, value=value, **kw), {}
+
+    return run
 
 
 def _describe(s: Squad) -> dict:
@@ -353,6 +382,9 @@ def plan(
     pool, entry["projection"] = projected_pool(con, players, now)
     by_id = {p.id: p for p in pool}
     value, params = objective(objective_name, pool, budget)
+    run = solver(objective_name, value, params)
+    if team_id is not None:
+        entry["last_round"] = last_round(fetcher, team_id, md["id"])
     entry |= {
         "params": params,
         "budget": budget,
@@ -375,28 +407,24 @@ def plan(
     try:
         keep = None
         if current:
-            keep = solve([by_id[i] for i in current if i in by_id], budget=1e9, value=value)
-            entry["keep"] = _describe(keep)
+            keep, info = run([by_id[i] for i in current if i in by_id], 1e9)
+            entry["keep"] = _describe(keep) | info
         moves = {"current": current, "max_changes": trades_left} if current else {}
         if windowed:
             moves = {"current": sorted(start), "max_changes": max_trades}
         try:
-            best = solve(
-                pool, budget, value=value, overlap=[(groups[k], c) for k, c in caps.items()], **moves
-            )
+            best, info = run(pool, budget, overlap=[(groups[k], c) for k, c in caps.items()], **moves)
         except Infeasible:
             # Budget or positions don't allow coming down that fast: at least don't share more.
             entry["shared_cap"] = relaxed
-            best = solve(
-                pool, budget, value=value, overlap=[(groups[k], c) for k, c in relaxed.items()], **moves
-            )
+            best, info = run(pool, budget, overlap=[(groups[k], c) for k, c in relaxed.items()], **moves)
     except Infeasible as e:
         entry["decision"] = f"none: infeasible ({e})"
         return entry
 
     out = [i for i in current if i not in {p.id for p in best.players}]
     inc = [p for p in best.players if p.id not in set(current)]
-    entry["plan"] = _describe(best)
+    entry["plan"] = _describe(best) | info
     if windowed:
         entry["window"] = {"changes": len(start - {p.id for p in best.players}), "max": max_trades}
     entry["shared"] = {k: len(o & {p.id for p in best.players}) for k, o in groups.items()}
@@ -416,6 +444,23 @@ def plan(
         "would save the plan" if (out or keep is None) else "would keep the squad, set line-up"
     )
     return entry
+
+
+def last_round(fetcher, team_id: int, matchday_id: int) -> dict | None:
+    """The team's points and rank in the Global ranking last matchday: the tournament with the most
+    teams among the team's own (observed 2026-12-22), so no id is kept. None if it isn't served."""
+    try:
+        tournaments = _get(fetcher, url(f"/fantasy-teams/{team_id}/tournaments"))
+        top = max(tournaments, key=lambda t: t.get("num_fantasy_teams") or 0)
+        r = _get(
+            fetcher,
+            url(f"/tournaments/{top['id']}/fantasy-teams/{team_id}/position", matchday=matchday_id - 1),
+        )
+    except (RuntimeError, ValueError, TypeError, KeyError):
+        return None
+    if not r.get("position") or not r.get("num_fantasy_teams"):
+        return None
+    return {"pts": r.get("pts"), "position": int(r["position"]), "of": int(r["num_fantasy_teams"])}
 
 
 def window_start(fetcher, team_id: int, matchday_id: int) -> set[int] | None:
@@ -475,6 +520,7 @@ def _between_turns(fetcher, con, team_id, config, entry, objective_name, scores)
     pool, entry["projection"] = projected_pool(con, players, datetime.fromisoformat(entry["at"]))
     by_id = {p.id: p for p in pool}
     value, params = objective(objective_name, pool, float(team["credits"]))
+    run = solver(objective_name, value, params)
     entry |= {"params": params, "budget": float(team["credits"]), "trades_left": 0}
     entry["current"] = [by_id[r["id"]].name if r["id"] in by_id else r["id"] for r in roster]
     entry["lineup"] = _lineup(roster, by_id)
@@ -500,11 +546,11 @@ def _between_turns(fetcher, con, team_id, config, entry, objective_name, scores)
     if fixed:
         entry["unscored"] = [ours[i].name for i in fixed]
     try:
-        best = solve(list(ours.values()), budget=1e9, value=value, played=played, fixed=fixed)
+        best, info = run(list(ours.values()), 1e9, played=played, fixed=fixed)
     except Infeasible as e:
         entry["decision"] = f"none: infeasible ({e})"
         return entry
-    entry["plan"] = _describe(best)
+    entry["plan"] = _describe(best) | info
     entry["trades"] = []
     entry["gain_xp"] = round(best.xp - _lineup_xp(roster, ours), 2)
     entry["odds"] = _odds(roster, ours, done, {p["id"]: p_playing(p) for p in players}, best)

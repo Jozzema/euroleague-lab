@@ -4,7 +4,19 @@ import itertools
 
 import pytest
 
-from euroleague_lab.squad import Infeasible, Player, buy_low, heat_check, solve
+from euroleague_lab.squad import (
+    Infeasible,
+    Player,
+    beat_odds,
+    buy_low,
+    coach_cov,
+    coach_linked,
+    heat_check,
+    linked_var,
+    slot_weights,
+    solve,
+    solve_heat,
+)
 
 _ids = itertools.count(1)
 
@@ -167,3 +179,63 @@ def test_between_turns_who_played_can_be_benched_but_not_promoted_or_made_captai
     assert played_well in six  # his 25 is kept in full, but it's too late to captain him
     # Without the rule the 50 would start and captain: the constraint is what stops it.
     assert solve(squad, budget=1e9).captain == played_bench_star
+
+
+def stack_pool():
+    """Club A's four stars all play club B. Three coaches: A's, B's and an unrelated one, X, who has a
+    point more expected, so xP alone would pick him."""
+    stars = [p(pos, 20, club="A", var=100.0, opp="B") for pos in ("G", "G", "F", "F")]
+    coaches = {
+        k: p("HC", x, club=k, var=150.0, opp=o)
+        for k, o, x in (("A", "B", 10), ("B", "A", 10), ("X", "Y", 11))
+    }
+    return stars + filler() + list(coaches.values()), coaches
+
+
+def test_a_coach_moves_with_his_own_players_and_against_his_opponents():
+    pool, c = stack_pool()
+    star = pool[0]
+    assert coach_cov(star, c["A"]) == pytest.approx(0.27 * (100 * 150) ** 0.5)
+    assert coach_cov(star, c["B"]) == -coach_cov(star, c["A"])
+    assert coach_cov(star, c["X"]) == 0
+
+
+def test_heat_check_links_the_coach_to_his_stars_only_when_it_needs_upside():
+    pool, c = stack_pool()
+    # Far below the target, more spread is the way up: A's coach, whose margin moves with the four stars.
+    assert solve(pool, 200).coach == c["X"]
+    s, info = solve_heat(pool, 200, lam=0.01, target=400, field_sd=16)
+    assert s.coach == c["A"] and set(pool[:4]) <= set(s.players) and info["share"] > 0
+    independent = sum(slot_weights(s)[x.id] ** 2 * x.var for x in s.players)
+    assert linked_var(s) > independent and info["sd_linked"] == pytest.approx(linked_var(s) ** 0.5, abs=0.05)
+    # Comfortably above it, less spread is safer: the opponents' coach hedges the stars.
+    s, info = solve_heat(pool, 200, lam=0.01, target=50, field_sd=16)
+    assert s.coach == c["B"]
+    assert 0 < beat_odds(s, 50, 16) == pytest.approx(info["odds"], abs=1e-5)
+
+
+def test_owning_what_the_field_owns_cuts_the_odds_of_beating_it():
+    pool, _ = stack_pool()
+    s = solve(pool, 200)
+    owned = solve([Player(**{**x.__dict__, "own": 0.6}) for x in pool], 200)
+    assert {x.id for x in owned.players} == {x.id for x in s.players}
+    assert beat_odds(owned, 400, 16) < beat_odds(s, 400, 16)
+
+
+def test_heat_check_keeps_the_transfer_limit():
+    pool, c = stack_pool()
+    current = solve([x for x in pool if x.pos != "HC" or x == c["X"]], 200)
+    s, _ = solve_heat(
+        pool, 200, lam=0.01, target=400, field_sd=16, current=[x.id for x in current.players], max_changes=0
+    )
+    assert s.coach == c["X"]
+    with pytest.raises(Infeasible):
+        solve_heat([x for x in pool if x.pos != "HC"], 200, lam=0.01, target=400, field_sd=16)
+
+
+def test_with_a_coach_set_heat_check_prefers_his_own_players():
+    coach = p("HC", 30, club="A", var=150.0, price=1.0)
+    own, other = p("F", 25, club="A", var=100.0, price=20.0), p("F", 26, var=100.0, price=20.0)
+    pool = [coach, own, other] + filler()  # budget for only one of the two
+    assert other in solve(pool, 70, value=heat_check(0.05)).players
+    assert own in solve(pool, 70, value=coach_linked(0.05, coach)).players

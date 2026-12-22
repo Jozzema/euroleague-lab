@@ -259,3 +259,15 @@ def test_notices_only_on_a_day_a_turn_locks(tmp_path):
     write(tmp_path, entry("xp", captain="B"))
     text, why = notice.notice_text(tmp_path, NOW)
     assert text.startswith("### R18: transfers lock Tue 22 Dec 17:59") and why == "written (1 plans)"
+
+
+def test_heat_check_shows_its_odds_its_linked_spread_and_every_team_its_last_round():
+    xp, heat = entry("xp"), entry("heat")
+    heat["keep"] |= {"odds": 0.0052, "sd_linked": 33.0}
+    heat["plan"] |= {"odds": 0.0074, "sd_linked": 36.0}
+    xp["last_round"] = {"pts": 169.45, "position": 48034, "of": 516258}
+    text = notice.render([xp, heat], LOCKS, None)
+    assert row(text, "Odds of a top-25 score") == "| Odds of a top-25 score | | 0.52% → **0.74%** |"
+    assert row(text, "Spread (sd)") == "| Spread (sd) | 30.0 → **32.0** | 33.0 → **36.0** |"
+    assert row(text, "Last round") == "| Last round | 169.45 pts, #48,034 of 516,258 (top 9.3%) | |"
+    assert "Odds of a top-25 score" not in notice.render([xp], LOCKS, None)  # no Heat Check: no row

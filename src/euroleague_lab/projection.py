@@ -491,6 +491,7 @@ def fantasy_pool(
                 var=round(var, 2),
                 own=float(pl.get("popularity") or 0.0),
                 rise=round(expected_rise(pos, price, mu, q), 3),
+                opp=(pl.get("opponent") or {}).get("abbreviation") or "",
             )
         )
     return pool
