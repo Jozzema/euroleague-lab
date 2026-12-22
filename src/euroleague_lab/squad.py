@@ -12,6 +12,7 @@ With `current` and `max_changes` it plans transfers: at most `max_changes` of th
 
 The objective is a value per player and slot weight s (0.5 bench, 1 full, 2 captain), so each team's
 objective (technical note, section 4) is one function: `expected_points`, `heat_check`, `buy_low`.
+Heat Check adds the coach link (`solve_heat`): one solve per coach, the best by its odds.
 """
 
 from collections import Counter
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.stats import norm
 
 POSITIONS = ("G", "F", "C")
 COACH = "HC"
@@ -33,6 +35,12 @@ MAX_PER_CLUB = 6
 # then the sixth man, the bench guard -> forward -> centre, the coach last.
 STARTER_ORDER = ("C", "F", "G")
 BENCH_ORDER = ("G", "F", "C")
+# A player's score moves with his club's margin, as his coach's does: correlation with his own coach,
+# and minus that with the opposing coach. Teammates' scores barely move together otherwise (0.015).
+# EuroLeague box scores 2007-2026, regulars (20+ minutes), measured 2026-12-22.
+RHO_COACH = 0.27
+# Risk levels tried for Heat Check, as shares of the first-order lambda (agent.objective).
+RISK_SHARES = (0.0, 0.25, 0.5, 0.75, 1.0)
 
 
 @dataclass(frozen=True)
@@ -46,6 +54,7 @@ class Player:
     var: float = 0.0  # variance of his fantasy points
     own: float = 0.0  # share of all teams that own him (0-1)
     rise: float = 0.0  # expected price change after the matchday
+    opp: str = ""  # the opposing club this matchday (same codes as club)
 
 
 Value = Callable[[Player, float], float]
@@ -222,3 +231,75 @@ def solve(
         return tuple(sorted(ps, key=lambda p: (seq.index(p.pos), -p.xp, p.id)))
 
     return Squad(order(starters, STARTER_ORDER), sixth, order(bench, BENCH_ORDER), head_coach, captain)
+
+
+def slot_weights(s: Squad) -> dict[int, float]:
+    """Each player's share of his points in the score: 1 on court and the coach, 0.5 bench, 2 captain."""
+    w = {p.id: 1.0 for p in (*s.starters, s.sixth, s.coach)} | {p.id: 0.5 for p in s.bench}
+    w[s.captain.id] = 2.0
+    return w
+
+
+def coach_cov(p: Player, coach: Player) -> float:
+    """Covariance of a player's points with a coach's: through the margin of the game they share."""
+    sign = 1 if p.club == coach.club else -1 if p.opp and p.opp == coach.club else 0
+    return sign * RHO_COACH * (p.var * coach.var) ** 0.5
+
+
+def linked_var(s: Squad) -> float:
+    """Variance of the matchday score: independent players plus the coach link."""
+    w = slot_weights(s)
+    v = sum(w[p.id] ** 2 * p.var for p in s.players)
+    return v + sum(2 * w[p.id] * coach_cov(p, s.coach) for p in s.players if p.pos != COACH)
+
+
+def beat_odds(s: Squad, target: float, field_sd: float) -> float:
+    """P(score beats the target) against the field: the target moves with the field's players, so
+    owning what the field owns cuts the spread that counts (Cov(f_p, G) = own_p * var_p)."""
+    w = slot_weights(s)
+    rel = linked_var(s) - 2 * sum(w[p.id] * p.own * p.var for p in s.players) + field_sd**2
+    return float(norm.sf(target, s.xp, max(rel, 1.0) ** 0.5))
+
+
+def coach_linked(lam: float, coach: Player) -> Value:
+    """Heat Check with this coach: the link adds 2 * lambda * s * Cov(p, coach) per player."""
+    base = heat_check(lam)
+    return lambda p, s: base(p, s) + (0.0 if p.pos == COACH else 2 * lam * s * coach_cov(p, coach))
+
+
+def solve_heat(
+    pool: Sequence[Player],
+    budget: float,
+    lam: float,
+    target: float,
+    field_sd: float,
+    shares: Iterable[float] = RISK_SHARES,
+    **kw,
+) -> tuple[Squad, dict]:
+    """Heat Check: for each risk level (a share of `lam`) and each coach, the best squad with that coach
+    linked to his club's players; keeps the one with the best odds of beating `target`. Other keyword
+    arguments go to solve (transfers, overlap, between-turns limits). Raises Infeasible if none is."""
+    coaches = [p for p in pool if p.pos == COACH]
+    best, info = None, {}
+    for share in shares:
+        tries = (
+            [(None, list(pool), expected_points)]
+            if share == 0
+            else [
+                (c, [p for p in pool if p.pos != COACH or p.id == c.id], coach_linked(lam * share, c))
+                for c in coaches
+            ]
+        )
+        for _, sub, value in tries:
+            try:
+                s = solve(sub, budget, value=value, **kw)
+            except Infeasible:
+                continue
+            odds = beat_odds(s, target, field_sd)
+            if best is None or odds > info["odds"]:
+                best, info = s, {"share": share, "lambda": round(lam * share, 4), "odds": odds}
+    if best is None:
+        raise Infeasible("no coach and risk level gives a legal squad")
+    info["odds"] = round(info["odds"], 5)
+    info["sd_linked"] = round(linked_var(best) ** 0.5, 1)
+    return best, info

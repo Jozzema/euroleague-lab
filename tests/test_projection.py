@@ -188,6 +188,7 @@ def test_live_pool_scores_by_the_model_and_the_games_availability(monkeypatch):
     assert pool[2].xp == 0  # same record, but the game lists him injured
     assert pool[3].xp > 10 > 0 > pool[4].xp  # coaches: the favourite's and the underdog's
     assert pool[5].xp < 2  # healthy, but never off the bench in 20 games
+    assert pool[1].opp == "FB" and pool[4].opp == "FA"  # Heat Check links players to coaches by game
 
 
 class Certain:

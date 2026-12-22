@@ -8,7 +8,7 @@ import pytest
 
 from euroleague_lab import agent
 from euroleague_lab.fantasy import config_url, players_url, trend_url
-from euroleague_lab.squad import Player
+from euroleague_lab.squad import RISK_SHARES, Player
 
 NOW = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
 MD, TEAM = 1545, 99
@@ -406,3 +406,26 @@ def test_players_bought_this_window_can_be_swapped_to_cut_the_overlap(con):
     api.routes[agent.roster_url(TEAM, MD - 1)] = {"players": [{"id": i} for i, _ in SQUAD]}
     e = agent.plan(api, con, TEAM, NOW, "value", others={"xp": {21, 22, 2, 3, 4, 6, 7, 8}})
     assert e["shared_cap"] == {"xp": 6} and e["shared"]["xp"] <= 6
+
+
+def test_heat_check_reports_its_odds_and_the_risk_it_chose(con):
+    e = agent.plan(FakeAPI(), con, TEAM, NOW, "heat")
+    assert e["params"]["target"] == agent.TARGET_SCORE
+    for d in (e["plan"], e["keep"]):
+        assert 0 < d["odds"] < 1 and d["share"] in RISK_SHARES and d["sd_linked"] > 0
+    assert "odds" not in agent.plan(FakeAPI(), con, TEAM, NOW, "xp")["plan"]
+
+
+def test_last_rounds_rank_comes_from_the_largest_of_the_teams_rankings(con):
+    api = FakeAPI()
+    api.routes[agent.url(f"/fantasy-teams/{TEAM}/tournaments")] = [
+        {"id": 9, "num_fantasy_teams": 100},
+        {"id": 7, "num_fantasy_teams": 500},
+    ]
+    api.routes[agent.url(f"/tournaments/7/fantasy-teams/{TEAM}/position", matchday=MD - 1)] = {
+        "position": 50,
+        "pts": 150.5,
+        "num_fantasy_teams": 500,
+    }
+    assert agent.plan(api, con, TEAM, NOW)["last_round"] == {"pts": 150.5, "position": 50, "of": 500}
+    assert agent.plan(FakeAPI(), con, TEAM, NOW)["last_round"] is None  # not served: no row

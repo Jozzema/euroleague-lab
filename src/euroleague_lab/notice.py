@@ -244,6 +244,16 @@ def _summary(entries: list[dict]) -> list[str]:
     def keep(e, k):
         return (e.get("keep") or {}).get(k)
 
+    def sd(d):  # Heat Check's spread counts the coach link
+        return None if d is None else d.get("sd_linked", d.get("sd"))
+
+    def last(e):
+        r = e.get("last_round")
+        if not r:
+            return ""
+        pts = f"{r['pts']:g} pts, " if r.get("pts") is not None else ""
+        return f"{pts}#{r['position']:,} of {r['of']:,} (top {r['position'] / r['of']:.1%})"
+
     def captain(e):
         pos, now = _positions(e), (e.get("lineup") or {}).get("captain")
         tag = lambda n: f"{n} ({pos[n]})" if n and n in pos else n  # noqa: E731
@@ -271,8 +281,8 @@ def _summary(entries: list[dict]) -> list[str]:
         if e["plan"].get("xp") is None or e["plan"].get("sd") is None:
             return ""
         k = e.get("keep") or {}
-        now = k["xp"] + GOOD_DAY * k["sd"] if k.get("xp") is not None and k.get("sd") is not None else None
-        return _arrow(now, e["plan"]["xp"] + GOOD_DAY * e["plan"]["sd"], lambda v: f"{v:.0f}")
+        now = k["xp"] + GOOD_DAY * sd(k) if k.get("xp") is not None and sd(k) is not None else None
+        return _arrow(now, e["plan"]["xp"] + GOOD_DAY * sd(e["plan"]), lambda v: f"{v:.0f}")
 
     def credits(e):
         if e.get("turn") or e.get("budget") is None or e["plan"].get("cost") is None:
@@ -291,12 +301,17 @@ def _summary(entries: list[dict]) -> list[str]:
 
     rows = [
         ("Goal", lambda e: GOAL.get(e["objective"], "")),
+        ("Last round", last),
         ("Transfers", transfers),
         ("Formation", formation),
         ("Captain", captain),
         ("Expected points", xp),
-        ("Spread (sd)", lambda e: _arrow(keep(e, "sd"), e["plan"].get("sd"), lambda v: f"{v:.1f}")),
+        ("Spread (sd)", lambda e: _arrow(sd(e.get("keep")), sd(e["plan"]), lambda v: f"{v:.1f}")),
         ("Good day (1 in 10)", good_day),
+        (
+            "Odds of a top-25 score",
+            lambda e: _arrow(keep(e, "odds"), e["plan"].get("odds"), lambda v: f"{v:.2%}"),
+        ),
         (
             "Owned by (average)",
             lambda e: _arrow(keep(e, "own_mean"), e["plan"].get("own_mean"), lambda v: f"{v:.0%}"),
