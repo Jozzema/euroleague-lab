@@ -80,10 +80,12 @@ Then start a first run by hand: `gh workflow run fantasy.yml -f job=daily`. With
 fetches the season's history itself and uploads it. Check that the `turn_lock` table now lists the
 current matchday's locks: from then on the scheduler starts the pre-lock runs on its own.
 
-**Notices by email (optional).** Create a private repository with one issue for the notices, and a
-fine-grained token with access to that repository only and **Issues: read and write**. Add the issue's
+**Notices by email (optional).** Create a private repository with an issue titled "Fantasy plans", and
+a fine-grained token with access to that repository only and **Issues: read and write**. Add the issue's
 URL as the secret `EL_DESK_ISSUE` and the token as the secret `EL_DESK_TOKEN`, then watch the
-repository (Watch → All activity) to get each comment by email. Without them, the step is skipped.
+repository (Watch → All activity) to get each notice by email. The notices start a new issue each
+month ("Fantasy plans: January 2027"), opened by the month's first round, and the old one is linked
+and closed; the secret only names the repository, so it never needs changing. Without them, the step is skipped.
 Both are secrets because a public repository's run logs are public: the plans go only to the issue,
 and the logs show one line per team.
 
