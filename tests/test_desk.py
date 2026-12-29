@@ -10,6 +10,7 @@ from euroleague_lab import desk
 from euroleague_lab.notice import MADRID
 
 REPO = "someone/private-desk"
+DEC = datetime(2026, 12, 29, 12, tzinfo=MADRID)
 URL = f"https://github.com/{REPO}/issues/1"
 LOCKS = [  # R20 locks on 29 and 30 Dec, R21 on 6 Jan
     {"matchday_id": 1547, "matchday": 20, "turn": 1, "locks_at": "2026-12-29T17:44:00+00:00"},
@@ -138,8 +139,9 @@ def test_an_untitled_issue_counts_as_the_month_it_was_opened_in_madrid():
     assert desk.issue_month(first(created="2026-12-31T23:30:00Z")) == (2027, 1)
 
 
-def test_main_picks_the_month_from_the_round_and_names_no_repository(notice, monkeypatch, capsys):
+def test_main_picks_the_month_from_the_round_and_names_no_repository(notice, monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("DESK_ISSUE", URL)
+    monkeypatch.setenv("EL_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(desk, "latest_schedule", lambda root: {"stub": True})
     monkeypatch.setattr(desk, "turn_locks", lambda s: LOCKS)
     g = FakeGH([first()])
@@ -153,10 +155,11 @@ def test_main_picks_the_month_from_the_round_and_names_no_repository(notice, mon
     assert f"::add-mask::{REPO}" in out.out
 
 
-def test_main_fails_on_a_post_error_without_naming_the_repository(notice, monkeypatch, capsys):
+def test_main_fails_on_a_post_error_without_naming_the_repository(notice, monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("DESK_ISSUE", URL)
+    monkeypatch.setenv("EL_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(desk, "latest_schedule", lambda root: None)
-    assert desk.main([str(notice())], run=FakeGH([first()], fail={"issue comment"})) == 1
+    assert desk.main([str(notice())], run=FakeGH([first()], fail={"issue comment"}), now=DEC) == 1
     err = capsys.readouterr().err
     assert "failed" in err and REPO not in err
 
