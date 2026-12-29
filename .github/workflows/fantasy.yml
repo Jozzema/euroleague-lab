@@ -84,9 +84,10 @@ jobs:
           .venv/bin/python -m euroleague_lab.build
           .venv/bin/python -m euroleague_lab.agent --brief
       - name: notice to the desk
-        # Posts the plans as a comment on a private issue (secrets EL_DESK_ISSUE, its URL, and
-        # EL_DESK_TOKEN, a token that can only comment there), only when the actions changed. Both are
-        # secrets so the public log shows neither; the plans themselves only go to the issue.
+        # Posts the plans to a private repository (secrets EL_DESK_ISSUE, the URL of an issue there, and
+        # EL_DESK_TOKEN, a token for its issues only), only when the actions changed: one issue per month,
+        # opened by a new month's first round (desk.py). Both are secrets so the public log shows neither;
+        # the plans themselves only go to the issue.
         # A failed post fails the step (GitHub emails) and isn't recorded, so the next run tries again.
         if: env.PLAN == 'yes'
         env:
@@ -96,7 +97,7 @@ jobs:
           if [ -z "$GH_TOKEN" ] || [ -z "$DESK_ISSUE" ]; then echo "no desk secrets: notice skipped"; exit 0; fi
           .venv/bin/python -m euroleague_lab.notice --out "$RUNNER_TEMP/notice.md"
           if [ -s "$RUNNER_TEMP/notice.md" ]; then
-            gh issue comment "$DESK_ISSUE" --body-file "$RUNNER_TEMP/notice.md" > /dev/null
+            .venv/bin/python -m euroleague_lab.desk "$RUNNER_TEMP/notice.md"
             .venv/bin/python -m euroleague_lab.notice --record "$RUNNER_TEMP/notice.md"
           fi
       - name: push to archive
